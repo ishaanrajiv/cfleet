@@ -1,0 +1,10 @@
+/target/
+/out/
+/.cfleet/
+.env
+.env.*
+machines.toml
+cfleet.toml
+*.jsonl
+*.pem
+*.key

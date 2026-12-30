@@ -1,0 +1,80 @@
+#!/bin/sh
+# Run the OpenSSH client and an unprivileged one-shot sshd over a pipe.
+# Nothing listens on a port. Neither endpoint reads user SSH configuration.
+set -eu
+cd "$(dirname "$0")/.."
+root=$(pwd)
+bin="$root/target/debug/cfleet"
+test -x "$bin"
+lab=$(mktemp -d "$root/target/ssh.XXXXXXXX")
+trap 'rm -rf "$lab"' EXIT
+mkdir "$lab/bin" "$lab/coordinator" "$lab/remote" "$lab/work"
+command -v ssh > "$lab/client"
+for k in host user; do
+  ssh-keygen -q -t ed25519 -N '' -f "$lab/$k"
+done
+printf 'fixture ' > "$lab/known"
+cat "$lab/host.pub" >> "$lab/known"
+cat > "$lab/server" <<CFG
+LogLevel ERROR
+HostKey "$lab/host"
+AuthorizedKeysFile "$lab/user.pub"
+StrictModes no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthenticationMethods publickey
+PermitUserRC no
+DisableForwarding yes
+PermitTTY no
+ForceCommand "$lab/command"
+CFG
+cat > "$lab/command" <<SCRIPT
+#!/bin/sh
+set -eu
+export HOME="$lab/remote"
+cd "\$HOME"
+exec sh -c "\$SSH_ORIGINAL_COMMAND"
+SCRIPT
+# The client hangs up its proxy after a normal channel close. Let the server
+# drain its last child and observe EOF instead.
+cat > "$lab/proxy" <<SCRIPT
+#!/bin/sh
+trap '' HUP
+/usr/sbin/sshd -i -e -f "$lab/server"
+exit \$?
+SCRIPT
+chmod 700 "$lab/proxy"
+cat > "$lab/config" <<CFG
+Host fixture
+  ProxyCommand "$lab/proxy"
+  IdentityFile "$lab/user"
+  IdentityAgent none
+  IdentitiesOnly yes
+  UserKnownHostsFile "$lab/known"
+  GlobalKnownHostsFile /dev/null
+  StrictHostKeyChecking yes
+Host * !fixture
+  ProxyCommand false
+CFG
+cat > "$lab/bin/ssh" <<SCRIPT
+#!/bin/sh
+exec "$(cat "$lab/client")" -F "$lab/config" "\$@"
+SCRIPT
+chmod 700 "$lab/bin/ssh" "$lab/command"
+export PATH="$lab/bin:$PATH" HOME="$lab/coordinator" CFLEET_HOME="$lab/state"
+unset SSH_AUTH_SOCK T3CODE_THREAD_ID
+cd "$lab/work"
+"$bin" init
+"$bin" init --project
+cat >> "$lab/state/machines.toml" <<CFG
+[machine.remote]
+ssh = "fixture"
+os = "linux"
+threads = 2
+CFG
+echo seed > input
+"$bin" run test --on remote --why integration 'mkdir out && cat input > out/data && echo "$CFLEET_MACHINE" >> out/data'
+printf 'seed\nremote\n' | cmp - out/data
+test -d "$lab/remote/.cache/cfleet/bin"
+test -z "$(ls -A "$lab/remote/.cache/cfleet/results")"
+echo "OpenSSH round trip passed"
