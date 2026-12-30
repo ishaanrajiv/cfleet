@@ -21,7 +21,7 @@ cd target/demo/project
 "$cfleet" here -t 2 -- echo 'allocated {threads} threads'
 "$cfleet" where run check 'echo hello'
 "$cfleet" run check 'mkdir -p out && echo "$CFLEET_MACHINE" > out/machine'
-cat out/machine
+cat out/check/machine
 "$cfleet" ledger --jobs --json
 ```
 
@@ -98,7 +98,7 @@ cfleet ledger 24 --ends --files --repeats
 - `mine` blocks new admissions. With `--in`, a job expected to overrun seeks a replacement slot first. The estimate uses successful attempts from the past 14 days. Unknown durations run up to the deadline. `--now` requests cancellation immediately. The supervisor polls for changes. Network delays can affect enforcement.
 - Jobs stopped for the owner restart from their original snapshot. Work in memory is lost. A pinned job waits until its machine is released. A stopped `here` command returns 250 for its caller to handle.
 - `avoid` is a temporary project preference that also applies to waiting jobs. An explicit pin or a sole eligible machine still works. `free` prefers a machine across projects. An owner reservation clears that preference.
-- Changed regular files in `out/` come back after the command. Use `--fetch all` for all results. A failed transfer leaves a receipt for `cfleet fetch <lane>`. Exit 252 denotes a missing result, 253 an exhausted send retry. Check the ledger's ending because the command can return those same codes.
+- Changed regular files in `out/` come back to the caller under `out/<lane>/` after the command. Use `--fetch all` for all results. A failed transfer leaves a receipt for `cfleet fetch <lane>`. Exit 252 denotes a missing result, 253 an exhausted send retry. Check the ledger's ending because the command can return those same codes.
 - Jobs can restart. Only use restartable commands. The [security notes](SECURITY.md) describe trust, retention and operating limits.
 
 ## Development

@@ -1,0 +1,127 @@
+// Each worker independently checks allocations. The lock owner is the process
+// supervising the command, so a dead submitter cannot release a running slot.
+use crate::*;
+use fs::File;
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Demand {
+    threads: u32,
+    slots: u32,
+    total: u32,
+    gpu_slots: u32,
+    cores: f64,
+    peak_mb: u64,
+    alone: bool,
+    cuda: bool,
+    gpu: bool,
+    quick: bool,
+}
+impl Demand {
+    pub fn new(m: &Machine, j: &Job, name: &str) -> Self {
+        let estimate = j.estimates.get(name);
+        Self {
+            threads: j.threads,
+            slots: m.slots,
+            total: m.threads,
+            gpu_slots: m.gpu_slots,
+            cores: estimate.map_or(4., |e| e.cores).min(j.threads as f64),
+            peak_mb: estimate.map_or(3072, |e| e.peak_mb),
+            alone: j.alone,
+            cuda: j.cuda,
+            gpu: j.gpu,
+            quick: j.quick,
+        }
+    }
+    fn fits(&self, others: &[Self], limits: &limits::Limits) -> bool {
+        if others.iter().any(|o| o.alone) {
+            return false;
+        }
+        if self.quick {
+            return others.iter().filter(|o| o.quick).count() < 2;
+        }
+        let mut n = 0;
+        let mut gpu = 0;
+        let mut used = 0;
+        let mut cores = self.cores;
+        for o in others.iter().filter(|o| !o.quick) {
+            if self.alone || self.cuda && o.cuda {
+                return false;
+            }
+            n += 1;
+            gpu += u32::from(o.gpu);
+            used += o.threads;
+            cores += o.cores;
+        }
+        if self.gpu && gpu >= self.gpu_slots {
+            return false;
+        }
+        if n < self.slots && used + self.threads <= self.total {
+            return true;
+        }
+        let adaptive = limits.cores.is_some_and(|max| cores <= max)
+            && n < limits.max_jobs.unwrap_or(self.slots);
+        if adaptive && limits.min_memory_percent > 0 {
+            let reading = limits::Reading::observe(limits);
+            if reading.memory <= limits.min_memory_percent {
+                return false;
+            }
+            if let Ok(info) = fs::read_to_string("/proc/meminfo") {
+                let total = info
+                    .lines()
+                    .find(|s| s.starts_with("MemTotal:"))
+                    .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    / 1024;
+                if total * u64::from(reading.memory - limits.min_memory_percent) / 100
+                    < self.peak_mb
+                {
+                    return false;
+                }
+            }
+        }
+        adaptive
+    }
+}
+pub struct Permit {
+    _file: File,
+    path: PathBuf,
+}
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+impl Permit {
+    pub fn acquire(base: &Path, req: &worker::Request) -> Result<Option<Self>> {
+        let dir = base.join("active");
+        mkdir(&dir)?;
+        let mutex = File::options()
+            .append(true)
+            .create(true)
+            .open(base.join("admission"))?;
+        mutex.lock()?;
+        let mut active = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            let file = match File::open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            match file.try_lock() {
+                Ok(()) => {
+                    let _ = fs::remove_file(path);
+                }
+                Err(fs::TryLockError::WouldBlock) => active.push(serde_json::from_reader(file)?),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if !req.demand.fits(&active, &req.policy.limits) {
+            return Ok(None);
+        }
+        let path = dir.join(&req.key);
+        let mut file = File::create_new(&path)?;
+        file.lock()?;
+        file.write_all(&serde_json::to_vec(&req.demand)?)?;
+        Ok(Some(Self { _file: file, path }))
+    }
+}

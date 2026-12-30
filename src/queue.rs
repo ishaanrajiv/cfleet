@@ -21,6 +21,8 @@ pub struct Job {
     pub gpu: bool,
     #[serde(default)]
     pub cuda: bool,
+    #[serde(default)]
+    pub quick: bool,
     pub alone: bool,
     pub owner: bool,
     pub here: bool,
@@ -32,6 +34,14 @@ pub struct Job {
     pub reserved: Option<String>,
     pub why: Option<String>,
     pub fingerprint: String,
+    #[serde(default)]
+    pub family: String,
+    #[serde(default)]
+    pub estimates: Map<String, history::Estimate>,
+    #[serde(default)]
+    pub attempt_queued: u64,
+    #[serde(default)]
+    pub input_bytes: u64,
     pub files: String,
     pub retry_after: Map<String, u64>,
 }
@@ -61,18 +71,28 @@ pub struct Record {
     pub how: String,
     pub code: i32,
     pub send_ms: u64,
+    #[serde(default)]
+    pub sent_bytes: u64,
     pub fetch_ms: u64,
     pub run_ms: u64,
+    #[serde(default)]
+    pub peak_mb: u64,
+    #[serde(default)]
+    pub paused_ms: u64,
+    #[serde(default)]
+    pub cpu_ms: u64,
+    #[serde(default)]
+    pub reading: Option<limits::Reading>,
 }
 pub fn read_log(dir: &Path) -> Result<Vec<Record>> {
     let p = dir.join("jobs.jsonl");
     if !p.try_exists()? {
         return Ok(vec![]);
     }
-    fs::read_to_string(p)?
+    Ok(fs::read_to_string(p)?
         .lines()
-        .map(|line| Ok(serde_json::from_str(line)?))
-        .collect()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect())
 }
 pub fn save(path: &Path, obj: &impl Serialize) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
@@ -145,6 +165,15 @@ impl<'a> Lease<'a> {
             _file: file,
         };
         edit(dir, |s| {
+            let mut job = job;
+            if job.estimates.is_empty() {
+                let log = read_log(dir)?;
+                job.estimates = job
+                    .eligible
+                    .iter()
+                    .map(|n| (n.clone(), history::estimate(&log, &job, n)))
+                    .collect()
+            }
             s.jobs.push(job);
             Ok(())
         })?;
@@ -205,51 +234,132 @@ impl State {
         names.sort_by_key(|n| !self.free.as_ref().is_some_and(|(k, _)| k == n));
         names
     }
-    fn room(&self, pool: &Pool, name: &str, j: &Job) -> Option<u32> {
+    pub fn room(&self, pool: &Pool, name: &str, j: &Job) -> Option<u32> {
         if self.mine.contains_key(name) {
             return None;
         }
         let m = pool.machine.get(name)?;
         let mut used = 0u32;
-        let mut slots = 0;
-        let mut gpu = 0;
-        for other in &self.jobs {
-            if j.id == other.id {
-                continue;
+        if j.quick {
+            let active = self
+                .jobs
+                .iter()
+                .filter(|o| o.machine.as_deref() == Some(name));
+            if active.clone().any(|o| o.alone) || active.filter(|o| o.quick).count() >= 2 {
+                return None;
             }
-            if other.machine.as_deref() == Some(name) || other.reserved.as_deref() == Some(name) {
-                if (j.cuda && other.cuda)
-                    || j.alone
-                    || other.alone
-                    || (!other.here
-                        && !j.here
-                        && other.project == j.project
-                        && other.lane == j.lane)
+            return Some(1);
+        }
+        let active: Vec<_> = self
+            .jobs
+            .iter()
+            .filter(|o| {
+                o.id != j.id
+                    && !o.quick
+                    && (o.machine.as_deref() == Some(name) || o.reserved.as_deref() == Some(name))
+            })
+            .collect();
+        let collision =
+            |a: &Job, b: &Job| !a.here && !b.here && a.project == b.project && a.lane == b.lane;
+        if active
+            .iter()
+            .any(|o| o.alone || j.alone || j.cuda && o.cuda || collision(j, o))
+        {
+            return None;
+        }
+        let gpu = active.iter().filter(|o| o.gpu).count() as u32;
+        if j.gpu && gpu >= m.gpu_slots {
+            return None;
+        }
+        let mut cores = 0.;
+        let cost = |o: &Job| {
+            o.estimates
+                .get(name)
+                .map_or(4., |e| e.cores)
+                .min(o.want as f64)
+        };
+        let time = now();
+        for o in &active {
+            let n = if o.reserved.as_deref() == Some(name) {
+                o.want.min(m.most.unwrap_or(m.threads))
+            } else {
+                o.threads
+            };
+            used = used.saturating_add(n);
+            cores += cost(o);
+        }
+        let left = m.threads.saturating_sub(used);
+        let want = j.want.min(m.most.unwrap_or(m.threads)).min(m.threads);
+        let fits = |o: &Job| {
+            active.len() < m.slots as usize
+                && left
+                    >= o.want
+                        .min(m.most.unwrap_or(m.threads))
+                        .min(m.threads)
+                        .div_ceil(2)
+                || m.limits.cores.is_some_and(|budget| {
+                    cores + cost(o) <= budget
+                        && active.len() < m.limits.max_jobs.unwrap_or(m.slots) as usize
+                })
+        };
+        if !fits(j) {
+            return None;
+        }
+        if j.reserved.as_deref() != Some(name) {
+            for ahead in self.jobs.iter().filter(|o| {
+                o.machine.is_none()
+                    && !o.quick
+                    && o.id != j.id
+                    && (!o.owner, o.queued, &o.id) < (!j.owner, j.queued, &j.id)
+                    && self.preferred(o).iter().any(|n| n == name)
+            }) {
+                if active.iter().any(|o| collision(ahead, o)) {
+                    continue;
+                }
+                if ahead.alone {
+                    let left = active
+                        .iter()
+                        .filter_map(|o| {
+                            Some(
+                                o.estimates
+                                    .get(name)?
+                                    .usual_ms?
+                                    .saturating_sub(time.saturating_sub(o.started?)),
+                            )
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    if !ahead.owner
+                        && !active.is_empty()
+                        && j.estimates
+                            .get(name)
+                            .and_then(|e| e.usual_ms)
+                            .is_some_and(|duration| {
+                                duration <= left
+                                    || duration <= 30000
+                                        && time.saturating_sub(ahead.queued) < 60000
+                            })
+                    {
+                        continue;
+                    }
+                    return None;
+                }
+                if ahead.gpu && gpu >= m.gpu_slots {
+                    continue;
+                }
+                if fits(ahead)
+                    || m.limits.cores.is_none()
+                    || time.saturating_sub(ahead.queued) > 60000
                 {
                     return None;
                 }
-                let cost = if other.reserved.as_deref() == Some(name) {
-                    other.want.min(m.most.unwrap_or(m.threads))
-                } else {
-                    other.threads
-                };
-                used = used.saturating_add(cost);
-                slots += 1;
-                gpu += u32::from(other.gpu);
-            } else if other.machine.is_none()
-                && j.reserved.as_deref() != Some(name)
-                && (other.owner && !j.owner
-                    || other.owner == j.owner && (other.queued, &other.id) < (j.queued, &j.id))
-                && self.preferred(other).iter().any(|n| n == name)
-                && (other.alone || (!other.gpu || gpu < m.gpu_slots))
-            {
-                return None;
             }
         }
-        let want = j.want.min(m.most.unwrap_or(m.threads)).min(m.threads);
-        let left = m.threads.saturating_sub(used);
-        (slots < m.slots && (!j.gpu || gpu < m.gpu_slots) && left >= want.div_ceil(2))
-            .then_some(left.min(want))
+        Some(if left >= want.div_ceil(2) {
+            left.min(want)
+        } else {
+            want
+        })
     }
     pub fn choose(&self, pool: &Pool, j: &Job) -> Option<(String, u32)> {
         self.preferred(j)
@@ -273,20 +383,7 @@ impl State {
     }
 }
 pub fn usual(log: &[Record], j: &Job, name: &str) -> Option<u64> {
-    let mut times: Vec<_> = log
-        .iter()
-        .rev()
-        .filter(|r| {
-            r.job.machine.as_deref() == Some(name)
-                && r.job.fingerprint == j.fingerprint
-                && r.job.project == j.project
-                && r.how == "passed"
-                && now().saturating_sub(r.ended) < 14 * 86400000
-        })
-        .map(|r| r.run_ms)
-        .collect();
-    times.sort_unstable();
-    times.get(times.len() / 2).copied()
+    history::estimate(log, j, name).usual_ms
 }
 fn expiry(hours: f64) -> Result<u64> {
     ensure!(
@@ -326,7 +423,9 @@ pub fn control(home: &Path, pool: &Pool, action: Action, as_json: bool) -> Resul
                         let running:Vec<_>=s.jobs.iter().filter(|j|j.machine.as_ref()==Some(n)).collect();
                         let waiting=s.jobs.iter().filter(|j|j.machine.is_none()&&s.preferred(j).contains(n)).count();
                         json!({
-                            "name":n, "enabled":m.enabled, "running":running.len(), "waiting":waiting,
+                            "name":n,"queued":s.jobs.iter().filter(|j|j.machine.is_none()&&s.preferred(j).first()==Some(n)).count(),
+                            "longest_wait":s.jobs.iter().filter(|j|j.machine.is_none()&&s.preferred(j).first()==Some(n)).map(|j|now().saturating_sub(j.queued)/1000).max().unwrap_or(0),
+                            "enabled":m.enabled, "running":running.len(), "waiting":waiting,
                             "threads":running.iter().map(|j|j.threads).sum::<u32>(),
                             "capacity":m.threads,"mine":s.mine.get(n),
                             "free":s.free.as_ref().is_some_and(|(k,_)|k==n)
@@ -344,7 +443,27 @@ pub fn control(home: &Path, pool: &Pool, action: Action, as_json: bool) -> Resul
                         j
                     })
                     .collect::<Vec<_>>();
-                json!({"machines":machines,"jobs":jobs})
+                let jobs: Vec<_> = jobs
+                    .into_iter()
+                    .map(|j| {
+                        let mut data = json!(&j);
+                        if let Some(n) = &j.machine {
+                            data["usual_ms"] = json!(j.estimates.get(n).and_then(|e| e.usual_ms));
+                            data["elapsed_ms"] =
+                                json!(now().saturating_sub(j.started.unwrap_or_else(now)));
+                        } else {
+                            data["wait_ms"] = json!(
+                                s.preferred(&j)
+                                    .iter()
+                                    .filter(|k| pool.machine.contains_key(*k))
+                                    .map(|n| history::forecast(s, pool, &j, n))
+                                    .min()
+                            );
+                        }
+                        data
+                    })
+                    .collect();
+                json!({"at":now()/1000,"machines":machines,"jobs":jobs})
             }
             Action::Mine(m) => {
                 if let Some(n) = &m.machine {
@@ -410,7 +529,7 @@ pub fn control(home: &Path, pool: &Pool, action: Action, as_json: bool) -> Resul
                         s.free = Some((n, expiry(hours)?))
                     }
                 }
-                json!({"free":s.free})
+                json!({"free":s.free.as_ref().map(|(n,t)|json!({"machine":n,"until":t/1000}))})
             }
             Action::Avoid {
                 machine,
@@ -473,7 +592,7 @@ pub fn control(home: &Path, pool: &Pool, action: Action, as_json: bool) -> Resul
                         .or_insert(0) += 1;
                 }
                 repeated.retain(|_, v| *v > 1);
-                let mut data = json!({"attempts":rows.len(),"run_ms":rows.iter().map(|r|r.run_ms).sum::<u64>(),"wait_ms":rows.iter().map(|r|r.job.started.unwrap_or(r.ended).saturating_sub(r.job.queued)).sum::<u64>()});
+                let mut data = json!({"attempts":rows.len(),"run_ms":rows.iter().map(|r|r.run_ms).sum::<u64>(),"wait_ms":rows.iter().map(|r|r.job.started.unwrap_or(r.ended).saturating_sub(r.job.attempt_queued.max(r.job.queued))).sum::<u64>()});
                 if jobs {
                     data["jobs"] = json!(rows)
                 }
@@ -488,7 +607,7 @@ pub fn control(home: &Path, pool: &Pool, action: Action, as_json: bool) -> Resul
                     )
                 }
                 if files {
-                    data["files"] = json!({"send_ms":rows.iter().map(|r|r.send_ms).sum::<u64>(),"fetch_ms":rows.iter().map(|r|r.fetch_ms).sum::<u64>()})
+                    data["files"] = json!({"sent_bytes":rows.iter().map(|r|r.sent_bytes).sum::<u64>(),"input_bytes":rows.iter().map(|r|r.job.input_bytes).sum::<u64>(),"send_ms":rows.iter().map(|r|r.send_ms).sum::<u64>(),"fetch_ms":rows.iter().map(|r|r.fetch_ms).sum::<u64>()})
                 }
                 if repeats {
                     data["repeats"] = json!(repeated)

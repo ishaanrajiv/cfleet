@@ -191,6 +191,16 @@ pub fn snapshot(root: &Path, p: &Project, lane: &str, also: &[String], dest: &Pa
     } else {
         copy_tree(root, tmp.path(), p, None)?
     }
+    for entry in WalkDir::new(tmp.path()) {
+        let e = entry?;
+        if e.file_type().is_file() {
+            let hex = digest(e.path())?;
+            // Identical source files keep the same mtime across checkouts.
+            // rsync still verifies contents rather than trusting mtimes.
+            let seconds = 1_500_000_000 + u64::from_str_radix(&hex[..12], 16)? % 200_000_000;
+            fs::File::open(e.path())?.set_modified(UNIX_EPOCH + Duration::from_secs(seconds))?;
+        }
+    }
     fs::rename(tmp.path(), dest)?;
     Ok(())
 }
@@ -201,10 +211,15 @@ pub fn ssh(host: &str) -> Command {
     c.args(SSH.split_whitespace().skip(1)).arg(host);
     c
 }
-pub fn sync(from: &str, to: &str, mirror: bool) -> Result<()> {
+pub fn sync(from: &str, to: &str, mirror: Option<&str>) -> Result<u64> {
     let mut c = Command::new("rsync");
     c.args(["-rlptc", "--safe-links", "--timeout=45", "-e", SSH]);
-    if mirror {
+    if let Some(id) = mirror {
+        valid(id)?;
+        // Only use a previous mirror as a basis for matching bytes. Never
+        // write into it while the previous holder may still be active.
+        c.arg("--stats")
+            .arg(format!("--copy-dest=../../mirrors/{id}"));
         c.args([
             "--delete",
             "--exclude=/.build/",
@@ -213,11 +228,8 @@ pub fn sync(from: &str, to: &str, mirror: bool) -> Result<()> {
             "--exclude=/out/",
         ]);
     }
-    ensure!(
-        c.arg("--").arg(from).arg(to).status()?.success(),
-        "rsync failed"
-    );
-    Ok(())
+    c.arg("--").arg(from).arg(to);
+    transfer::run(&c)
 }
 #[derive(Serialize, Deserialize)]
 pub struct Receipt {
@@ -228,11 +240,31 @@ pub struct Receipt {
     pub started: u64,
 }
 impl Receipt {
+    pub fn outcome(&self, home: &Path, machine: &Machine) -> Option<worker::End> {
+        valid(&self.key).ok()?;
+        let bytes = if let Some(host) = &machine.ssh {
+            let r = ssh(host)
+                .arg(format!("cat .cache/cfleet/results/{}/end.json", self.key))
+                .output()
+                .ok()?;
+            if !r.status.success() {
+                return None;
+            }
+            r.stdout
+        } else {
+            fs::read(home.join("results").join(&self.key).join("end.json")).ok()?
+        };
+        serde_json::from_slice(&bytes).ok()
+    }
     pub fn path(&self, home: &Path) -> PathBuf {
         home.join("pending").join(&self.key)
     }
     pub fn get(&self, home: &Path, pool: &Pool, root: &Path) -> Result<worker::End> {
         valid(&self.key)?;
+        let claim = fs::File::open(self.path(home))?;
+        claim
+            .try_lock()
+            .context("another process is collecting these results")?;
         let m = pool
             .machine
             .get(&self.machine)
@@ -242,7 +274,7 @@ impl Receipt {
             sync(
                 &format!("{host}:.cache/cfleet/results/{}/", self.key),
                 temp.path().to_str().context("path")?,
-                false,
+                None,
             )?;
             temp.path().to_owned()
         } else {
@@ -251,7 +283,9 @@ impl Receipt {
         let end: worker::End = serde_json::from_reader(fs::File::open(base.join("end.json"))?)?;
         let out = base.join("out");
         if out.is_dir() {
-            let dest = root.join("out");
+            valid(&self.lane)?;
+            ensure!(!root.join("out").is_symlink(), "refusing linked out/");
+            let dest = root.join("out").join(&self.lane);
             ensure!(!dest.is_symlink(), "refusing symlinked output directory");
             mkdir(&dest)?;
             for rel in tree(&out)?.keys() {
@@ -315,5 +349,177 @@ pub fn fetch(home: &Path, pool: &Pool, root: &Path, project: &str, lane: &str) -
         }
     }
     ensure!(n > 0, "no pending results for {project}/{lane}");
+    Ok(())
+}
+
+pub fn safe_folder(path: &str) -> Result<()> {
+    ensure!(
+        !path.is_empty()
+            && path.split('/').all(|s| !s.is_empty()
+                && s != "."
+                && s != ".."
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))),
+        "expected a relative cache directory"
+    );
+    Ok(())
+}
+pub fn seed(mirrors: &Path, dir: &Path, prefix: &str, seed: &str) -> Result<()> {
+    safe_folder(seed)?;
+    let dest = dir.join(seed);
+    if dest.exists() {
+        return Ok(());
+    }
+    let candidate = fs::read_dir(mirrors)?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(prefix) && e.path() != dir)
+        .map(|e| e.path().join(seed))
+        .filter(|p| p.is_dir() && !p.is_symlink())
+        .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok());
+    if let Some(src) = candidate {
+        mkdir(dest.parent().unwrap())?;
+        let mut c = Command::new("cp");
+        if cfg!(target_os = "macos") {
+            c.arg("-cRp");
+        } else {
+            c.args(["-Rp", "--reflink=auto"]);
+        }
+        ensure!(c.arg(src).arg(dest).status()?.success(), "seed failed");
+    }
+    Ok(())
+}
+pub fn apply(from: &Path, to: &Path, seed: Option<&str>) -> Result<()> {
+    let mut c = Command::new("rsync");
+    c.args([
+        "-rlptc",
+        "--safe-links",
+        "--delete",
+        "--exclude=/.build/",
+        "--exclude=/target/",
+        "--exclude=/build/",
+        "--exclude=/out/",
+    ]);
+    if let Some(s) = seed {
+        safe_folder(s)?;
+        c.arg(format!("--filter=P /{s}/***"));
+    }
+    ensure!(
+        c.arg("--")
+            .arg(format!("{}/", from.display()))
+            .arg(to)
+            .status()?
+            .success(),
+        "mirror update failed"
+    );
+    Ok(())
+}
+
+// Only private mirrors with a usage marker are eligible. Never evict receipts,
+// results, or directories a user supplied to the low-level queue.
+pub fn prune(base: &Path, keep: &str, budget: u64, min_disk_gb: u64) -> Result<()> {
+    let marks = base.join("usage");
+    mkdir(&marks)?;
+    fs::write(marks.join(keep), [])?;
+    if budget == 0 && min_disk_gb == 0 {
+        return Ok(());
+    }
+    let mut entries = vec![];
+    let mut total = 0;
+    for item in fs::read_dir(&marks)? {
+        let item = item?;
+        let Some(name) = item.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.len() != 41 || !name.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+            continue;
+        }
+        let dir = base.join("mirrors").join(&name);
+        if dir.is_symlink() || !dir.is_dir() {
+            continue;
+        }
+        let size = WalkDir::new(&dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.metadata().ok())
+            .map(|m| m.len())
+            .sum::<u64>();
+        total += size;
+        if name != keep {
+            entries.push((item.metadata()?.modified()?, name, dir, size));
+        }
+    }
+    entries.sort_unstable();
+    for (_, name, dir, size) in entries {
+        if (budget == 0 || total <= budget)
+            && (min_disk_gb == 0
+                || limits::Reading::observe(&limits::Limits {
+                    min_disk_gb,
+                    ..Default::default()
+                })
+                .disk
+                    >= min_disk_gb)
+        {
+            break;
+        }
+        let lock = fs::File::options()
+            .append(true)
+            .create(true)
+            .open(base.join("locks").join(&name))?;
+        if lock.try_lock().is_err() {
+            continue;
+        }
+        if dir.is_dir() {
+            fs::remove_dir_all(dir)?;
+        }
+        let _ = fs::remove_file(marks.join(name));
+        total = total.saturating_sub(size);
+    }
+    Ok(())
+}
+
+// Immutable assets are opt-in at both ends. A project cannot grant itself
+// permission to read arbitrary folders from an SSH account.
+pub fn assets(home: &Path, p: &Project, m: &Machine, receive: bool) -> Result<()> {
+    let Some(host) = m.ssh.as_deref() else {
+        return Ok(());
+    };
+    if receive == m.leaves {
+        return Ok(());
+    }
+    for path in &p.shared {
+        if !m.shared.contains(path) {
+            continue;
+        }
+        let relative = path.strip_prefix("~/").unwrap_or(path);
+        safe_folder(relative)?;
+        ensure!(!relative.split('/').any(secret), "private asset path");
+        let local = home
+            .join("shared")
+            .join(&p.name)
+            .join(hash(relative.as_bytes()));
+        mkdir(&local)?;
+        let here = format!("{}/", local.display());
+        let there = format!("{host}:{relative}/");
+        let mut c = Command::new("rsync");
+        c.args([
+            "-rt",
+            "--timeout=45",
+            "--ignore-existing",
+            "--exclude=.*",
+            "--exclude=*.key",
+            "--exclude=*.pem",
+            "--exclude=*.p12",
+            "-e",
+            SSH,
+        ]);
+        if receive {
+            c.arg(there).arg(here);
+        } else {
+            c.arg(format!("--rsync-path=mkdir -p {relative} && rsync"))
+                .arg(here)
+                .arg(there);
+        }
+        transfer::run(&c)?;
+    }
     Ok(())
 }

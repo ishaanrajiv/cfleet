@@ -48,37 +48,178 @@ pub fn here(home: &Path, pool: &Pool, h: Here) -> Result<i32> {
         fingerprint: files::hash(&serde_json::to_vec(&h.argv)?),
         ..Job::new()
     };
-    let lease = Lease::join(home, job)?;
-    let Some(job) = wait(&lease, pool)? else {
-        return Ok(130);
-    };
-    let req = Request {
-        argv: h
-            .argv
-            .iter()
-            .map(|s| s.replace("{threads}", &job.threads.to_string()))
-            .collect(),
-        env: Map::new(),
-        machine: pool.local.clone(),
-        threads: job.threads,
-        key: String::new(),
-        mirror: String::new(),
-        all: false,
-    };
-    let end = worker::execute(&req, &env::current_dir()?, true, || {
-        Ok(pulse(&lease, pool, None)?.stop)
-    })?;
-    let ended = now();
-    lease.record(Record {
-        run_ms: ended.saturating_sub(job.started.unwrap()),
+    direct_job(
+        home,
+        pool,
         job,
-        ended,
-        how: end.how,
-        code: end.code,
-        send_ms: 0,
-        fetch_ms: 0,
-    })?;
-    Ok(end.code)
+        env::current_dir()?,
+        h.argv,
+        Map::new(),
+        limits::Policy::default(),
+    )
+}
+pub fn direct(home: &Path, pool: &Pool, q: Direct) -> Result<i32> {
+    worker::signals();
+    pool.check(&q.machine)?;
+    valid(&q.repo)?;
+    valid(&q.lane)?;
+    let m = &pool.machine[&q.machine];
+    ensure!(
+        m.enabled && !m.leaves,
+        "machine unavailable for direct queue calls"
+    );
+    let mut vars = Map::new();
+    for e in q.env {
+        let (k, v) = e.split_once('=').context("use NAME=value")?;
+        ensure!(!k.is_empty(), "empty variable");
+        vars.insert(k.into(), v.into());
+    }
+    let cmd = q.command.join(" ");
+    let gpu = !q.no_gpu && !classify::compile_only(&cmd);
+    let kind = if q.alone {
+        "timing"
+    } else if gpu {
+        "draw"
+    } else {
+        "cpu"
+    };
+    let full = format!("{} {:?}", cmd, vars);
+    ensure!(
+        !m.never
+            .as_ref()
+            .is_some_and(|r| regex::Regex::new(r).unwrap().is_match(&full))
+            && m.may.as_ref().is_none_or(|v| v.iter().any(|x| x == kind)),
+        "machine restriction"
+    );
+    ensure!(!gpu || m.gpu_slots > 0, "no GPU slots");
+    let job = Job {
+        project: q.repo,
+        lane: q.lane,
+        label: q.label.unwrap_or_else(|| "queue".into()),
+        eligible: vec![q.machine],
+        who: q.who.or_else(|| env::var("T3CODE_THREAD_ID").ok()),
+        gpu,
+        cuda: q.gpu_alone,
+        quick: q.quick,
+        want: q.threads,
+        owner: q.owner,
+        alone: q.alone,
+        fingerprint: files::hash(cmd.as_bytes()),
+        ..Job::new()
+    };
+    let policy = limits::Policy {
+        quick: q.quick,
+        when_away: q.when_away,
+        lid_ok: q.lid_ok,
+        normal: q.priority == "normal",
+        playing: q.pause_rule,
+        limit: if q.quick {
+            Some(q.limit.unwrap_or(20).min(20))
+        } else {
+            q.limit
+        },
+        gpu,
+        ..Default::default()
+    };
+    direct_job(
+        home,
+        pool,
+        job,
+        q.dir,
+        vec!["sh".into(), "-c".into(), cmd],
+        vars,
+        policy,
+    )
+}
+fn direct_job(
+    home: &Path,
+    pool: &Pool,
+    job: Job,
+    path: PathBuf,
+    argv: Vec<String>,
+    env: Map<String, String>,
+    mut policy: limits::Policy,
+) -> Result<i32> {
+    let lease = Lease::join(home, job)?;
+    while let Some(job) = wait(&lease, pool)? {
+        let name = job.machine.as_ref().unwrap();
+        let machine = &pool.machine[name];
+        let key = format!("{}-{}", job.id, job.attempt);
+        let mirror = if job.here {
+            key.clone()
+        } else {
+            files::hash(path.as_os_str().as_encoded_bytes())
+        };
+        let host = machine.ssh.as_deref();
+        let bin = host
+            .map(|h| worker::prepare(home, h, &mirror, &machine.os))
+            .transpose()?;
+        policy.limits = machine.limits.clone();
+        policy.free = lease.change(|s, _| Ok(s.free.as_ref().is_some_and(|(k, _)| k == name)))?;
+        let req = Request {
+            policy: policy.clone(),
+            demand: capacity::Demand::new(machine, &job, name),
+            here: job.here,
+            direct: Some(path.clone()),
+            seed: None,
+            prefix: String::new(),
+            argv: argv
+                .iter()
+                .map(|s| s.replace("{threads}", &job.threads.to_string()))
+                .collect(),
+            env: env.clone(),
+            machine: name.clone(),
+            threads: job.threads,
+            key: key.clone(),
+            mirror,
+            all: false,
+        };
+        let status = worker::remote(host.zip(bin.as_deref()), &req, || pulse(&lease, pool, None))?;
+        let result = home.join("results").join(&key);
+        let end: End = if let Some(h) = host {
+            let r = files::ssh(h)
+                .arg(format!(
+                    "cat .cache/cfleet/results/{key}/end.json && rm -rf .cache/cfleet/results/{key}"
+                ))
+                .output()?;
+            serde_json::from_slice(&r.stdout)
+                .unwrap_or_else(|_| End::new(status, "connection lost"))
+        } else {
+            let data = fs::read(result.join("end.json"))?;
+            fs::remove_dir_all(&result)?;
+            serde_json::from_slice(&data)?
+        };
+        let ended = now();
+        lease.record(Record {
+            run_ms: ended.saturating_sub(job.started.unwrap()),
+            job: job.clone(),
+            ended,
+            peak_mb: end.peak_mb,
+            cpu_ms: end.cpu_ms,
+            paused_ms: end.paused_ms,
+            reading: end.reading,
+            how: end.how.clone(),
+            code: end.code,
+            sent_bytes: 0,
+            send_ms: 0,
+            fetch_ms: 0,
+        })?;
+        if worker::cancelled() {
+            return Ok(130);
+        }
+        if end.how != "held" {
+            return Ok(end.code);
+        }
+        lease.change(|s, i| {
+            let j = &mut s.jobs[i];
+            j.machine = None;
+            j.started = None;
+            j.attempt_queued = now();
+            j.retry_after.insert(name.clone(), now() + 1000);
+            Ok(())
+        })?;
+    }
+    Ok(130)
 }
 struct Work<'a> {
     home: &'a Path,
@@ -88,6 +229,8 @@ struct Work<'a> {
     task: &'a Task,
     env: Map<String, String>,
     mirror: String,
+    project: Project,
+    prefix: String,
 }
 impl Work<'_> {
     fn stopped_before_start(&self, j: &Job, lease: &Lease, send_ms: u64) -> Result<End> {
@@ -95,34 +238,49 @@ impl Work<'_> {
         lease.record(Record {
             job: j.clone(),
             ended: now(),
+            peak_mb: end.peak_mb,
+            cpu_ms: end.cpu_ms,
+            paused_ms: end.paused_ms,
+            reading: end.reading.clone(),
             how: end.how.clone(),
             code: end.code,
             run_ms: 0,
+            sent_bytes: 0,
             send_ms,
             fetch_ms: 0,
         })?;
         Ok(end)
     }
-    fn send(&self, host: Option<&str>, os: &str) -> Result<Option<String>> {
+    fn send(&self, host: Option<&str>, os: &str, key: &str) -> Result<(Option<String>, u64)> {
+        if self.task.quick {
+            return host
+                .map(|h| worker::prepare(self.home, h, &self.mirror, os))
+                .transpose()
+                .map(|bin| (bin, 0));
+        }
         let (bin, dest) = if let Some(host) = host {
             let bin = worker::prepare(self.home, host, &self.mirror, os)?;
-            (
-                Some(bin),
-                format!("{host}:.cache/cfleet/mirrors/{}/", self.mirror),
-            )
+            (Some(bin), format!("{host}:.cache/cfleet/incoming/{key}/"))
         } else {
-            let dir = self.home.join("mirrors").join(&self.mirror);
+            let dir = self.home.join("incoming").join(key);
             mkdir(&dir)?;
             (None, dir.to_str().context("invalid path")?.to_owned())
         };
-        files::sync(&format!("{}/", self.stage.display()), &dest, true)?;
-        Ok(bin)
+        let sent = files::sync(
+            &format!("{}/", self.stage.display()),
+            &dest,
+            Some(&self.mirror),
+        )?;
+        Ok((bin, sent))
     }
     fn attempt(&self, lease: &Lease, j: &Job, log: &[Record]) -> Result<End> {
         let name = j.machine.as_ref().unwrap();
         let host = self.pool.machine[name].ssh.as_deref();
         let start = now();
-        let uploaded = self.send(host, &self.pool.machine[name].os);
+        let key = format!("{}-{}", j.id, j.attempt);
+        let machine = &self.pool.machine[name];
+        let uploaded = self.send(host, &machine.os, &key);
+        let sent_bytes = uploaded.as_ref().map_or(0, |v| v.1);
         let sent = now();
         let mut ran = 0;
         let mut fetched = 0;
@@ -131,10 +289,42 @@ impl Work<'_> {
                 eprintln!("cfleet: {name}: {e:#}");
                 End::new(253, "not sent")
             }
-            Ok(bin) => {
-                let key = format!("{}-{}", j.id, j.attempt);
+            Ok((bin, _)) => {
+                let (free, rank) = lease.change(|s, i| {
+                    Ok((
+                        s.free.as_ref().is_some_and(|(k, _)| k == name),
+                        s.jobs[..i]
+                            .iter()
+                            .filter(|o| o.machine.as_ref() == Some(name) && !o.quick)
+                            .count() as u32,
+                    ))
+                })?;
+                let t = self.task;
                 let req = Request {
                     key: key.clone(),
+                    prefix: self.prefix.clone(),
+                    direct: None,
+                    here: false,
+                    seed: self.project.seed.clone(),
+                    demand: capacity::Demand::new(machine, j, name),
+                    policy: limits::Policy {
+                        quick: t.quick,
+                        away: t.away,
+                        when_away: t.when_away,
+                        lid_ok: t.lid_ok,
+                        normal: t.priority == "normal",
+                        limits: machine.limits.clone(),
+                        free,
+                        rank,
+                        gpu: j.gpu,
+                        wait_ms: now().saturating_sub(j.queued),
+                        playing: self.project.playing.clone(),
+                        limit: if t.quick {
+                            Some(t.limit.unwrap_or(20).min(20))
+                        } else {
+                            t.limit
+                        },
+                    },
                     machine: name.clone(),
                     mirror: self.mirror.clone(),
                     threads: j.threads,
@@ -148,14 +338,18 @@ impl Work<'_> {
                             .replace("{threads}", &j.threads.to_string()),
                     ],
                 };
+                if j.gpu
+                    && !j.quick
+                    && let Err(e) = files::assets(self.home, &self.project, machine, false)
+                {
+                    eprintln!("cfleet: {e}")
+                }
                 let estimate = usual(log, j, name);
                 let beat = || pulse(lease, self.pool, estimate);
                 let done = if beat()?.stop || worker::cancelled() {
                     return self.stopped_before_start(j, lease, sent.saturating_sub(start));
-                } else if let (Some(h), Some(b)) = (host, bin) {
-                    worker::remote(h, &b, &req, beat)
                 } else {
-                    worker::mirrored(self.home, &req, || Ok(beat()?.stop)).map(|_| ())
+                    worker::remote(host.zip(bin.as_deref()), &req, beat)
                 };
                 ran = now().saturating_sub(sent);
                 if let Err(e) = &done {
@@ -187,17 +381,48 @@ impl Work<'_> {
                         }
                     }
                 }
+                if j.gpu
+                    && !j.quick
+                    && let Err(e) = files::assets(self.home, &self.project, machine, true)
+                {
+                    eprintln!("cfleet: {e}")
+                }
                 fetched = now().saturating_sub(before);
-                result.unwrap_or_else(|| End::new(252, "not fetched"))
+                result.unwrap_or_else(|| {
+                    let code = done.unwrap_or(255);
+                    // A failure of the file channel says nothing about whether
+                    // the command ran. Read the independent completion record.
+                    let marker = receipt.outcome(self.home, machine);
+                    if let Some(marker) = marker {
+                        return End {
+                            code: if marker.code == 0 { 252 } else { marker.code },
+                            how: "not fetched".into(),
+                            ..marker
+                        };
+                    }
+                    if code == 255 && machine.leaves {
+                        End::new(255, "lost")
+                    } else {
+                        End::new(
+                            if code == 0 || code == 255 { 252 } else { code },
+                            "not fetched",
+                        )
+                    }
+                })
             }
         };
         lease.record(Record {
             job: j.clone(),
             ended: now(),
+            peak_mb: end.peak_mb,
+            cpu_ms: end.cpu_ms,
+            paused_ms: end.paused_ms,
+            reading: end.reading.clone(),
             how: end.how.clone(),
             code: end.code,
             run_ms: ran,
-            send_ms: sent - start,
+            sent_bytes,
+            send_ms: sent.saturating_sub(start),
             fetch_ms: fetched,
         })?;
         Ok(end)
@@ -225,7 +450,12 @@ pub fn task(
             "invalid variable name"
         )
     }
-    let (eligible, reasons, gpu) = project.eligible(pool, &t, mac)?;
+    let Placement {
+        eligible,
+        reasons,
+        gpu,
+        cuda,
+    } = project.eligible(pool, &t, mac)?;
     let mut j = Job {
         project: project.name.clone(),
         lane: t.lane.clone(),
@@ -233,7 +463,8 @@ pub fn task(
         eligible,
         want: t.threads,
         gpu,
-        cuda: t.cuda,
+        cuda,
+        quick: t.quick,
         owner: t.owner,
         alone: t.alone,
         why: t.why.clone(),
@@ -241,20 +472,34 @@ pub fn task(
         ..Job::new()
     };
     let log = edit(home, |_| read_log(home))?;
+    j.family = history::family(&t.command);
+    j.estimates = j
+        .eligible
+        .iter()
+        .map(|n| (n.clone(), history::estimate(&log, &j, n)))
+        .collect();
+    if mac
+        && let Some(last) = log.iter().rev().find(|r| {
+            r.job.project == j.project
+                && r.job.lane == j.lane
+                && r.how == "passed"
+                && now().saturating_sub(r.ended) < 1_800_000
+        })
+    {
+        j.eligible
+            .sort_by_key(|n| Some(n) != last.job.machine.as_ref());
+    }
     if plan {
-        let prediction = edit(home, |s| {
-            let usual: Map<_, _> = j.eligible.iter().map(|n| (n, usual(&log, &j, n))).collect();
-            Ok(
-                json!({"eligible":j.eligible,"excluded":reasons,"machine":s.choose(pool,&j).map(|v|v.0),"mine":s.mine,"avoid":s.avoid.get(&j.project),"usual_ms":usual,"remote_probed":false}),
-            )
-        })?;
+        let prediction = edit(home, |s| Ok(history::placement(s, pool, &j, &reasons)))?;
         output(prediction, as_json);
         return Ok(if j.eligible.is_empty() { 1 } else { 0 });
     }
     ensure!(!j.eligible.is_empty(), "no eligible machines: {reasons:?}");
     let tmp = tempfile::tempdir_in(home)?;
     let stage = tmp.path().join("snapshot");
-    if let Some(path) = &t.from {
+    if t.quick {
+        mkdir(&stage)?;
+    } else if let Some(path) = &t.from {
         files::snapshot(
             &path.canonicalize()?,
             &Project {
@@ -268,15 +513,26 @@ pub fn task(
     } else {
         files::snapshot(&root, &project, &t.lane, &t.also, &stage)?
     }
-    j.files = files::hash(&serde_json::to_vec(&files::tree(&stage)?)?);
-    let mirror = files::hash(&serde_json::to_vec(&(&j.project, &j.lane))?);
+    let inputs = files::tree(&stage)?;
+    j.files = files::hash(&serde_json::to_vec(&inputs)?);
+    for rel in inputs.keys() {
+        j.input_bytes += fs::symlink_metadata(stage.join(rel))?.len();
+    }
+
+    let prefix = files::hash(j.project.as_bytes())[..20].to_owned();
+    let mirror = format!("{prefix}-{}", &files::hash(j.lane.as_bytes())[..20]);
+    if let Some(seed) = &project.seed {
+        files::safe_folder(seed)?;
+    }
     let work = Work {
         home,
         pool,
         root: &root,
         stage: &stage,
         task: &t,
-        env: project.env,
+        env: std::mem::take(&mut project.env),
+        project,
+        prefix,
         mirror,
     };
     let lease = Lease::join(home, j)?;
@@ -286,6 +542,18 @@ pub fn task(
         if worker::cancelled() {
             return Ok(130);
         }
+        if end.how == "lost" {
+            // With no completion acknowledgement the old worker can still
+            // be alive. Wait beyond its heartbeat timeout before re-admitting.
+            let until = std::time::Instant::now() + Duration::from_secs(24);
+            eprintln!("cfleet: worker disconnected; waiting for the previous lease to expire");
+            while std::time::Instant::now() < until {
+                if worker::cancelled() {
+                    return Ok(130);
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
         match end.how.as_str() {
             "not sent" => {
                 failed += 1;
@@ -293,16 +561,22 @@ pub fn task(
                     return Ok(253);
                 }
             }
-            "stopped" => (),
+            "stopped" | "held" | "lost" => (),
+            "graphics unavailable" if job.eligible.len() > 1 => (),
             _ => return Ok(end.code),
         }
         lease.change(|s, i| {
             let j = &mut s.jobs[i];
             let old = j.machine.take().unwrap();
-            if end.how == "not sent" {
+            if end.how == "held" || end.how == "graphics unavailable" {
+                j.retry_after.insert(old, now() + 1500);
+            } else if end.how == "lost" {
+                j.retry_after.insert(old, now() + 60_000);
+            } else if end.how == "not sent" {
                 j.retry_after.insert(old, now() + 1000);
             }
             j.started = None;
+            j.attempt_queued = now();
             if let Some(n) = j.reserved.clone() {
                 j.eligible.sort_by_key(|k| k != &n)
             }

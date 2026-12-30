@@ -12,10 +12,16 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+mod capacity;
+mod classify;
 mod config;
 mod files;
+mod history;
+mod install;
+mod limits;
 mod queue;
 mod run;
+mod transfer;
 mod worker;
 use config::*;
 use queue::*;
@@ -43,6 +49,8 @@ enum Action {
     Doctor,
     /// Run an argv in the current directory, subject to the local queue
     Here(Here),
+    /// Queue a command in an existing directory without sending project files
+    Queue(Direct),
     /// Run a shell command on an eligible machine in an isolated project mirror
     Run(Task),
     /// Restrict a run to macOS
@@ -94,9 +102,7 @@ enum Action {
         machine: Option<String>,
     },
     /// Show working-tree overrides for a lane
-    Lane {
-        lane: String,
-    },
+    Lane { lane: String },
     /// Create a snapshot in a new directory
     Stage {
         lane: String,
@@ -105,12 +111,24 @@ enum Action {
         also: Vec<String>,
     },
     /// Retry unfinished result transfers
-    Fetch {
-        lane: String,
+    Fetch { lane: String },
+    /// Activate this build, roll back or remove its managed launcher
+    Install(install::Install),
+    /// List installed builds and the active version
+    Version {
+        #[arg(long)]
+        prefix: Option<PathBuf>,
     },
-    Version,
+    #[command(hide = true, name = "__transfer")]
+    Transfer {
+        #[arg(last = true, required = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     #[command(hide = true, name = "__worker")]
-    Worker,
+    Worker {
+        #[arg(long)]
+        local: bool,
+    },
 }
 #[derive(Subcommand)]
 enum Plan {
@@ -118,8 +136,48 @@ enum Plan {
     Mac(Task),
 }
 #[derive(Args)]
-struct Here {
+struct Direct {
+    machine: String,
+    #[arg(long, default_value = "manual")]
+    repo: String,
+    #[arg(long, default_value = "default")]
+    lane: String,
+    #[arg(long, default_value = ".")]
+    dir: PathBuf,
+    #[arg(long)]
+    label: Option<String>,
+    #[arg(long)]
+    who: Option<String>,
+    #[arg(long)]
+    env: Vec<String>,
     #[arg(short = 't', long, default_value_t = 4)]
+    threads: u32,
+    #[arg(long)]
+    owner: bool,
+    #[arg(long)]
+    alone: bool,
+    #[arg(long)]
+    no_gpu: bool,
+    #[arg(long)]
+    gpu_alone: bool,
+    #[arg(long)]
+    quick: bool,
+    #[arg(long)]
+    lid_ok: bool,
+    #[arg(long)]
+    when_away: bool,
+    #[arg(long)]
+    pause_rule: Option<String>,
+    #[arg(long)]
+    limit: Option<u64>,
+    #[arg(long,default_value="auto",value_parser=["auto","normal"])]
+    priority: String,
+    #[arg(required = true, last = true)]
+    command: Vec<String>,
+}
+#[derive(Args)]
+struct Here {
+    #[arg(short = 't', long, default_value_t = 6)]
     threads: u32,
     #[arg(short = 'w', long)]
     what: Option<String>,
@@ -132,34 +190,46 @@ struct Here {
 }
 #[derive(Args)]
 struct Task {
+    #[arg(long,env="CFLEET_QUICK",value_parser=clap::builder::BoolishValueParser::new(),conflicts_with_all=["alone","away","when_away"])]
+    quick: bool,
+    #[arg(long, env = "CFLEET_AWAY",value_parser=clap::builder::BoolishValueParser::new(), requires = "alone")]
+    away: bool,
+    #[arg(long, env = "CFLEET_WHEN_AWAY",value_parser=clap::builder::BoolishValueParser::new())]
+    when_away: bool,
+    #[arg(long, env = "CFLEET_LID_OK",value_parser=clap::builder::BoolishValueParser::new())]
+    lid_ok: bool,
+    #[arg(long,env="CFLEET_PRIORITY",default_value="auto",value_parser=["auto","normal"])]
+    priority: String,
+    #[arg(long)]
+    limit: Option<u64>,
     lane: String,
-    #[arg(short = 't', long, default_value_t = 4)]
+    #[arg(short = 't', long, default_value_t = 6, env = "CFLEET_WANT")]
     threads: u32,
-    #[arg(long, requires = "why")]
+    #[arg(long, requires = "why", env = "CFLEET_ON")]
     on: Option<String>,
-    #[arg(long, requires = "on")]
+    #[arg(long, requires = "on", env = "CFLEET_WHY")]
     why: Option<String>,
-    #[arg(long, value_delimiter = ',')]
+    #[arg(long, value_delimiter = ',', env = "CFLEET_NEEDS")]
     needs: Vec<String>,
-    #[arg(long)]
+    #[arg(long, env = "CFLEET_OWNER",value_parser=clap::builder::BoolishValueParser::new())]
     owner: bool,
-    #[arg(long)]
+    #[arg(long, env = "CFLEET_ALONE",value_parser=clap::builder::BoolishValueParser::new())]
     alone: bool,
-    #[arg(long)]
+    #[arg(long, env = "CFLEET_CUDA",value_parser=clap::builder::BoolishValueParser::new())]
     cuda: bool,
-    #[arg(long, conflicts_with = "kind")]
+    #[arg(long, conflicts_with = "kind", env = "CFLEET_NOGPU",value_parser=clap::builder::BoolishValueParser::new())]
     no_gpu: bool,
-    #[arg(long,value_parser=["cpu","gpu"])]
+    #[arg(long,value_parser=["cpu","gpu"],env="CFLEET_KIND")]
     kind: Option<String>,
     #[arg(long)]
     env: Vec<String>,
-    #[arg(long)]
+    #[arg(long, env = "CFLEET_ALSO")]
     also: Vec<String>,
     #[arg(long)]
     root: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, env = "CFLEET_FROM")]
     from: Option<PathBuf>,
-    #[arg(long,value_parser=["all"])]
+    #[arg(long,value_parser=["all"],env="CFLEET_FETCH")]
     fetch: Option<String>,
     command: String,
 }
@@ -210,12 +280,27 @@ fn main() {
 }
 fn entry() -> Result<i32> {
     let Cli { action, json } = Cli::parse();
-    if matches!(action, Action::Worker) {
-        return worker::serve();
+    if let Action::Transfer { args } = action {
+        return transfer::supervise(args);
     }
-    if matches!(action, Action::Version) {
-        println!("cfleet {}", env!("CARGO_PKG_VERSION"));
+    if let Action::Worker { local } = action {
+        return worker::serve(local);
+    }
+    if let Action::Version { prefix } = action {
+        install::info(prefix, json)?;
         return Ok(0);
+    }
+    if let Action::Install(opts) = action {
+        install::apply(opts)?;
+        return Ok(0);
+    }
+    if let Action::Here(h) = &action
+        && env::var("CFLEET_ACTIVE").as_deref() == Ok("1")
+    {
+        use std::os::unix::process::CommandExt;
+        let n = env::var("CFLEET_THREADS")?;
+        let args: Vec<_> = h.argv.iter().map(|a| a.replace("{threads}", &n)).collect();
+        return Err(Command::new(&args[0]).args(&args[1..]).exec().into());
     }
     let home = home()?;
     if let Action::Init { project } = action {
@@ -240,6 +325,7 @@ fn entry() -> Result<i32> {
                 json,
             )
         }
+        Action::Queue(q) => return run::direct(&home, &pool, q),
         Action::Here(h) => return run::here(&home, &pool, h),
         Action::Run(t) => return run::task(&home, &pool, t, false, false, json),
         Action::Mac(t) => return run::task(&home, &pool, t, true, false, json),
@@ -250,7 +336,18 @@ fn entry() -> Result<i32> {
         }
         Action::Lane { lane } => {
             let (_, p) = Project::load(None)?;
-            output(json!({"lane":lane,"paths":p.lanes.get(&lane)}), json)
+            if json {
+                output(json!({"lane":lane,"paths":p.lanes.get(&lane)}), true)
+            } else {
+                println!(
+                    "{}",
+                    match p.lanes.get(&lane) {
+                        None => String::new(),
+                        Some(v) if v.is_empty() => "-".into(),
+                        Some(v) => v.join(" "),
+                    }
+                )
+            }
         }
         Action::Stage { lane, dest, also } => {
             let (root, p) = Project::load(None)?;
@@ -258,7 +355,10 @@ fn entry() -> Result<i32> {
         }
         Action::Fetch { lane } => {
             let (root, p) = Project::load(None)?;
-            files::fetch(&home, &pool, &root, &p.name, &lane)?
+            if let Err(e) = files::fetch(&home, &pool, &root, &p.name, &lane) {
+                eprintln!("cfleet: {e:#}");
+                return Ok(252);
+            }
         }
         other => queue::control(&home, &pool, other, json)?,
     }

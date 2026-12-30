@@ -26,7 +26,13 @@ pub fn cancelled() -> bool {
 }
 #[derive(Serialize, Deserialize)]
 pub struct Request {
+    pub policy: limits::Policy,
+    pub demand: capacity::Demand,
     pub key: String,
+    pub direct: Option<PathBuf>,
+    pub here: bool,
+    pub seed: Option<String>,
+    pub prefix: String,
     pub mirror: String,
     pub machine: String,
     pub threads: u32,
@@ -36,12 +42,24 @@ pub struct Request {
 }
 #[derive(Serialize, Deserialize)]
 pub struct End {
+    #[serde(default)]
+    pub peak_mb: u64,
+    #[serde(default)]
+    pub cpu_ms: u64,
+    #[serde(default)]
+    pub paused_ms: u64,
+    #[serde(default)]
+    pub reading: Option<limits::Reading>,
     pub code: i32,
     pub how: String,
 }
 impl End {
     pub fn new(code: i32, how: &str) -> Self {
         Self {
+            peak_mb: 0,
+            cpu_ms: 0,
+            paused_ms: 0,
+            reading: None,
             code,
             how: how.into(),
         }
@@ -58,9 +76,23 @@ pub fn execute(
     here: bool,
     mut poll: impl FnMut() -> Result<bool>,
 ) -> Result<End> {
+    use limits::Decision;
+    let mut monitor = limits::Monitor::new(&req.policy);
+    match monitor.update(false) {
+        Decision::Wait(reason) => {
+            eprintln!("cfleet: waiting for {reason}");
+            return Ok(End::new(250, "held"));
+        }
+        Decision::Stop => return Ok(End::new(251, "graphics unavailable")),
+        Decision::Run => (),
+    }
     let mut cmd = Command::new(req.argv.first().context("missing command")?);
     cmd.args(&req.argv[1..]).current_dir(dir).process_group(0);
-    if !here {
+    if here {
+        // The supervisor uses stdin for heartbeats. FD 3 carries the caller's stdin.
+        use std::os::fd::FromRawFd;
+        cmd.stdin(unsafe { fs::File::from_raw_fd(3) });
+    } else {
         cmd.stdin(Stdio::null());
     }
     for (k, v) in &req.env {
@@ -72,7 +104,21 @@ pub fn execute(
         cmd.env(k, value);
     }
     cmd.env("CFLEET_MACHINE", &req.machine)
-        .env("CFLEET_THREADS", req.threads.to_string());
+        .env("CFLEET_THREADS", req.threads.to_string())
+        .env("FLEET_MACHINE", &req.machine)
+        .env("FLEET_THREADS", req.threads.to_string())
+        .env("CFLEET_ACTIVE", "1")
+        .env_remove("CFLEET_ON")
+        .env_remove("CFLEET_WHY");
+    if !req.policy.normal && (req.policy.present(&monitor.reading) || here) {
+        // Only lower the priority of this child.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::nice(10);
+                Ok(())
+            });
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         // Preserve the inherited CPU mask, narrowing it to the granted width.
@@ -115,21 +161,28 @@ pub fn execute(
             return Ok(End::new(127, "spawn failed"));
         }
     };
-    loop {
+    let began = Instant::now();
+    let limit = req.policy.limit.map(Duration::from_secs);
+    let group = -(child.id() as i32);
+    let mut paused = None::<Instant>;
+    let mut paused_ms = 0;
+    let mut end = loop {
         if let Some(status) = child.try_wait()? {
-            return Ok(End::new(
+            break End::new(
                 status
                     .code()
                     .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)),
                 if status.success() { "passed" } else { "failed" },
-            ));
+            );
         }
         let check = poll();
-        if cancelled() || !matches!(check, Ok(false)) {
-            let group = -(child.id() as i32);
-            // The child is a process group leader and is deliberately not reaped
-            // until both signals have been sent, preventing PID reuse.
+        let timeout = limit.is_some_and(|n| began.elapsed() >= n);
+        let state = monitor.update(true);
+        if cancelled() || timeout || !matches!(check, Ok(false)) || matches!(state, Decision::Stop)
+        {
+            // Keep the group leader unreaped through both signals to prevent PID reuse.
             unsafe {
+                libc::kill(group, libc::SIGCONT);
                 libc::kill(group, libc::SIGTERM);
             }
             thread::sleep(Duration::from_millis(150));
@@ -138,30 +191,143 @@ pub fn execute(
             }
             child.wait()?;
             check?;
-            return Ok(if cancelled() {
+            break if timeout {
+                End::new(124, "timeout")
+            } else if cancelled() {
                 End::new(130, "cancelled")
             } else {
                 End::new(250, "stopped")
-            });
+            };
+        }
+        if let Decision::Wait(reason) = state {
+            if paused.is_none() {
+                eprintln!("cfleet: paused for {reason}");
+                unsafe {
+                    libc::kill(group, libc::SIGSTOP);
+                }
+                paused = Some(Instant::now())
+            }
+        } else if let Some(t) = paused.take() {
+            paused_ms += t.elapsed().as_millis() as u64;
+            unsafe {
+                libc::kill(group, libc::SIGCONT);
+            }
         }
         thread::sleep(Duration::from_millis(80));
+    };
+    end.paused_ms = paused_ms + paused.map_or(0, |t| t.elapsed().as_millis() as u64);
+    end.reading = Some(monitor.reading);
+    // Each one-shot supervisor runs exactly one job. POSIX reports KB on
+    // Linux and bytes on macOS.
+    unsafe {
+        let mut u: libc::rusage = std::mem::zeroed();
+        if libc::getrusage(libc::RUSAGE_CHILDREN, &mut u) == 0 {
+            let units = if cfg!(target_os = "macos") {
+                1048576
+            } else {
+                1024
+            };
+            end.peak_mb = (u.ru_maxrss as u64).div_ceil(units);
+            end.cpu_ms = ((u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1000
+                + i64::from((u.ru_utime.tv_usec + u.ru_stime.tv_usec) as i32) / 1000)
+                as u64;
+        }
     }
+    Ok(end)
 }
-pub fn mirrored(base: &Path, req: &Request, poll: impl FnMut() -> Result<bool>) -> Result<End> {
+// A command may regenerate the same bytes. Record the change time as well.
+fn output_versions(out: &Path) -> Result<Map<PathBuf, String>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut files = files::tree(out)?;
+    for (rel, value) in &mut files {
+        let stat = fs::symlink_metadata(out.join(rel))?;
+        value.push_str(&format!(
+            ":{}:{}:{}",
+            stat.ino(),
+            stat.ctime(),
+            stat.ctime_nsec()
+        ));
+    }
+    Ok(files)
+}
+fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<bool>) -> Result<End> {
     valid(&req.mirror)?;
     valid(&req.key)?;
-    let dir = base.join("mirrors").join(&req.mirror);
+    let result = base.join("results").join(&req.key);
+    mkdir(&result)?;
+    let finish = |end: End| -> Result<End> {
+        save(&result.join("end.json"), &end)?;
+        Ok(end)
+    };
+    let Some(_permit) = capacity::Permit::acquire(base, req)? else {
+        let _ = fs::remove_dir_all(base.join("incoming").join(&req.key));
+        return finish(End::new(250, "held"));
+    };
+    let mirrors = base.join("mirrors");
+    mkdir(&mirrors)?;
+    let dir = mirrors.join(&req.mirror);
+    let incoming = base.join("incoming").join(&req.key);
+    let lock_dir = base.join("locks");
+    mkdir(&lock_dir)?;
+    let lock = fs::File::options()
+        .create(true)
+        .append(true)
+        .open(lock_dir.join(&req.mirror))?;
+    if !req.policy.quick {
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) => {
+                    if poll()? || cancelled() {
+                        return finish(End::new(250, "stopped"));
+                    }
+                    thread::sleep(Duration::from_millis(80))
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    if let Some(path) = &req.direct {
+        let end = execute(req, path, req.here, poll)?;
+        return finish(end);
+    }
+    if !req.policy.quick {
+        mkdir(&dir)?;
+        let caps = &req.policy.limits;
+        if let Err(e) = files::prune(
+            base,
+            &req.mirror,
+            caps.max_cache_gb.saturating_mul(1 << 30),
+            caps.min_disk_gb,
+        ) {
+            eprintln!("cfleet: cache maintenance: {e}")
+        }
+        if let Some(seed) = &req.seed {
+            files::seed(&mirrors, &dir, &req.prefix, seed)?
+        }
+        let copied = files::apply(&incoming, &dir, req.seed.as_deref());
+        let _ = fs::remove_dir_all(&incoming);
+        if let Err(e) = copied {
+            eprintln!("cfleet: staging failed: {e}");
+            return finish(End::new(253, "not sent"));
+        }
+    }
+    if req.policy.quick {
+        let end = execute(req, &dir, false, poll)?;
+        return finish(end);
+    }
     let out = dir.join("out");
+    ensure!(!out.is_symlink(), "refusing linked out/");
+    mkdir(&out)?;
     let before = if req.all {
         Map::new()
     } else {
-        files::tree(&out)?
+        output_versions(&out)?
     };
     let end = execute(req, &dir, false, poll)?;
-    let result = base.join("results").join(&req.key);
-    mkdir(&result)?;
+
     if end.how != "stopped" && end.how != "cancelled" {
-        for (rel, digest) in files::tree(&out)? {
+        for (rel, digest) in output_versions(&out)? {
             if before.get(&rel) == Some(&digest) || out.join(&rel).is_symlink() {
                 continue;
             }
@@ -170,17 +336,20 @@ pub fn mirrored(base: &Path, req: &Request, poll: impl FnMut() -> Result<bool>) 
             fs::copy(out.join(rel), dest)?;
         }
     }
-    save(&result.join("end.json"), &end)?;
-    Ok(end)
+    finish(end)
 }
-pub fn serve() -> Result<i32> {
+pub fn serve(local: bool) -> Result<i32> {
     signals();
-    let base = PathBuf::from(env::var_os("HOME").context("no HOME")?).join(".cache/cfleet");
+    let base = if local {
+        home()?
+    } else {
+        PathBuf::from(env::var_os("HOME").context("no HOME")?).join(".cache/cfleet")
+    };
     let mut input = BufReader::new(std::io::stdin()).lines();
     let req: Request = serde_json::from_str(&input.next().context("no job")??)?;
     let first: Pulse = serde_json::from_str(&input.next().context("no initial heartbeat")??)?;
     let (tx, rx) = mpsc::channel();
-    tx.send(first)?;
+    tx.send((Instant::now(), first))?;
     thread::spawn(move || {
         for line in input {
             let Some(p) = line
@@ -189,18 +358,18 @@ pub fn serve() -> Result<i32> {
             else {
                 break;
             };
-            if tx.send(p).is_err() {
+            if tx.send((Instant::now(), p)).is_err() {
                 break;
             }
         }
     });
     let mut last = Instant::now();
     let mut deadline = None;
-    mirrored(&base, &req, || {
+    let end = mirrored(&base, &req, || {
         loop {
             match rx.try_recv() {
-                Ok(p) => {
-                    last = Instant::now();
+                Ok((received, p)) => {
+                    last = received;
                     if p.stop {
                         return Ok(true);
                     }
@@ -213,7 +382,9 @@ pub fn serve() -> Result<i32> {
         Ok(last.elapsed() > Duration::from_secs(20)
             || deadline.is_some_and(|d| Instant::now() >= d))
     })?;
-    Ok(0)
+    // 255 on the wire means an SSH error. The JSON receipt always reports
+    // the original exit status, including a command that returned 255.
+    Ok(if end.code == 255 { 254 } else { end.code })
 }
 
 // Only the SSH transport exists in V1. The same binary serves one job and
@@ -244,7 +415,7 @@ pub fn prepare(home: &Path, host: &str, mirror: &str, expected_os: &str) -> Resu
         .with_context(|| format!("need a worker build at {}", local.display()))?;
     let bin = format!(".cache/cfleet/bin/{sum}");
     let check = format!(
-        "umask 077 && mkdir -p .cache/cfleet/bin .cache/cfleet/mirrors/{mirror} && if test -x {bin}; then echo ready; else echo upload; fi"
+        "umask 077 && mkdir -p .cache/cfleet/bin .cache/cfleet/incoming .cache/cfleet/mirrors/{mirror} && if test -x {bin}; then echo ready; else echo upload; fi"
     );
     let r = files::ssh(host).arg(check).output()?;
     ensure!(r.status.success(), "prepare {host}");
@@ -264,16 +435,39 @@ pub fn prepare(home: &Path, host: &str, mirror: &str, expected_os: &str) -> Resu
     Ok(bin)
 }
 pub fn remote(
-    host: &str,
-    bin: &str,
+    target: Option<(&str, &str)>,
     req: &Request,
     mut beat: impl FnMut() -> Result<Pulse>,
-) -> Result<()> {
+) -> Result<i32> {
     let first = beat()?;
-    let mut child = files::ssh(host)
-        .arg(format!("exec {bin} __worker"))
-        .stdin(Stdio::piped())
-        .spawn()?;
+    let mut command = if let Some((host, bin)) = target {
+        let mut c = files::ssh(host);
+        c.arg(format!("exec {bin} __worker"));
+        c
+    } else {
+        let mut c = Command::new(env::current_exe()?);
+        c.args(["__worker", "--local"]);
+        c
+    };
+    if req.here {
+        ensure!(target.is_none(), "here must run locally");
+        // Keep the original stdin on a separate descriptor across exec.
+        let input = unsafe { libc::fcntl(0, libc::F_DUPFD_CLOEXEC, 4) };
+        ensure!(input >= 0, "could not preserve stdin");
+        use std::os::fd::FromRawFd;
+        let fd = unsafe { fs::File::from_raw_fd(input) };
+        unsafe {
+            command.pre_exec(move || {
+                use std::os::fd::AsRawFd;
+                if libc::dup2(fd.as_raw_fd(), 3) < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    }
+    let mut child = command.stdin(Stdio::piped()).spawn()?;
     let mut stdin = child.stdin.take().unwrap();
     let sending = (|| -> Result<()> {
         writeln!(
@@ -292,15 +486,22 @@ pub fn remote(
             if pulse.stop {
                 break;
             }
-            thread::sleep(Duration::from_millis(200));
+            thread::sleep(Duration::from_millis(if target.is_some() {
+                160
+            } else {
+                45
+            }));
         }
         Ok(())
     })();
     drop(stdin);
     let status = child.wait()?;
-    if !status.success() {
-        sending?;
-        bail!("worker connection ended ({status})")
+    if let Err(e) = sending
+        && !e
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
+    {
+        return Err(e);
     }
-    Ok(())
+    Ok(status.code().unwrap_or(255))
 }

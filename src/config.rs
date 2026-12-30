@@ -84,6 +84,12 @@ pub struct Machine {
     #[serde(default)]
     pub order: i32,
     pub never: Option<String>,
+    #[serde(default)]
+    pub limits: limits::Limits,
+    #[serde(default)]
+    pub leaves: bool,
+    #[serde(default)]
+    pub shared: Vec<String>,
     pub may: Option<Vec<String>>,
 }
 impl Pool {
@@ -143,6 +149,7 @@ impl Pool {
 #[serde(deny_unknown_fields, default)]
 pub struct Project {
     pub name: String,
+    #[serde(deserialize_with = "lane_paths")]
     pub lanes: Map<String, Vec<String>>,
     pub skip: Vec<String>,
     pub needs: Map<String, String>,
@@ -151,6 +158,39 @@ pub struct Project {
     pub draws: Option<String>,
     pub never_draws: Option<String>,
     pub linux: Option<String>,
+    pub playing: Option<String>,
+    pub tools: Option<String>,
+    pub old_locks: Option<String>,
+    pub seed: Option<String>,
+    pub shared: Vec<String>,
+}
+fn lane_paths<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Map<String, Vec<String>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Paths {
+        Words(String),
+        List(Vec<String>),
+    }
+    Ok(Map::<String, Paths>::deserialize(input)?
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                k,
+                match v {
+                    Paths::Words(s) => s.split_whitespace().map(str::to_owned).collect(),
+                    Paths::List(v) => v,
+                },
+            )
+        })
+        .collect())
+}
+pub struct Placement {
+    pub eligible: Vec<String>,
+    pub reasons: Map<String, String>,
+    pub gpu: bool,
+    pub cuda: bool,
 }
 impl Project {
     pub fn load(root: Option<&Path>) -> Result<(PathBuf, Self)> {
@@ -174,12 +214,7 @@ impl Project {
         }
         Ok((root.to_owned(), p))
     }
-    pub fn eligible(
-        &self,
-        pool: &Pool,
-        t: &Task,
-        mac: bool,
-    ) -> Result<(Vec<String>, Map<String, String>, bool)> {
+    pub fn eligible(&self, pool: &Pool, t: &Task, mac: bool) -> Result<Placement> {
         valid(&t.lane)?;
         if let Some(name) = &t.on {
             pool.check(name)?;
@@ -188,7 +223,11 @@ impl Project {
                 "give a reason for --on"
             )
         }
-        let matches = |r: &str| Regex::new(r).unwrap().is_match(&t.command);
+        let restricted = std::iter::once(t.command.clone())
+            .chain(self.env.iter().map(|(k, v)| format!("{k}={v}")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let matches = |r: &str| Regex::new(r).unwrap().is_match(&restricted);
         let mut needs = t.needs.clone();
         for (k, r) in &self.needs {
             if matches(r) {
@@ -198,13 +237,26 @@ impl Project {
         if t.cuda {
             needs.push("nvidia".into())
         }
-        let gpu = t.cuda
+        let cuda = t.cuda || needs.iter().any(|n| n == "nvidia");
+        ensure!(!mac || !cuda, "CUDA requires run on Linux");
+        let mac = mac
+            || needs.iter().any(|n| {
+                n != "any"
+                    && n != "nvidia"
+                    && n != "linux"
+                    && !pool
+                        .machine
+                        .values()
+                        .any(|m| m.os == "linux" && m.has.contains(n))
+            });
+        let gpu = cuda
             || t.kind.as_deref() == Some("gpu")
             || (!t.no_gpu
                 && t.kind.is_none()
+                && !classify::compile_only(&t.command)
                 && (self.draws.as_deref().is_some_and(matches)
                     || (mac && !self.never_draws.as_deref().is_some_and(matches))));
-        let kind = if t.cuda {
+        let kind = if cuda {
             "cuda"
         } else if t.alone && mac {
             "timing"
@@ -213,10 +265,6 @@ impl Project {
         } else {
             "cpu"
         };
-        let restricted = std::iter::once(t.command.clone())
-            .chain(self.env.iter().map(|(k, v)| format!("{k}={v}")))
-            .collect::<Vec<_>>()
-            .join(" ");
         let only: Vec<_> = self
             .only
             .iter()
@@ -234,6 +282,8 @@ impl Project {
             });
             let reason = if !m.enabled {
                 "disabled".into()
+            } else if cuda && m.os != "linux" {
+                "requires Linux".into()
             } else if mac && m.os != "macos" {
                 "requires macOS".into()
             } else if !only.is_empty() && !only.contains(&name) {
@@ -266,6 +316,11 @@ impl Project {
             why.insert(name.clone(), reason);
         }
         ok.sort_by_key(|k| pool.machine[k].order);
-        Ok((ok, why, gpu))
+        Ok(Placement {
+            eligible: ok,
+            reasons: why,
+            gpu,
+            cuda,
+        })
     }
 }

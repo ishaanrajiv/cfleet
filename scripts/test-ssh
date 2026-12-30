@@ -73,8 +73,8 @@ os = "linux"
 threads = 2
 CFG
 echo seed > input
-"$bin" run test --on remote --why integration 'mkdir out && cat input > out/data && echo "$CFLEET_MACHINE" >> out/data'
-printf 'seed\nremote\n' | cmp - out/data
+"$bin" run test --on remote --why integration 'mkdir -p out && cat input > out/data && echo "$CFLEET_MACHINE" >> out/data'
+printf 'seed\nremote\n' | cmp - out/test/data
 test -d "$lab/remote/.cache/cfleet/bin"
 test -z "$(ls -A "$lab/remote/.cache/cfleet/results")"
 echo "OpenSSH round trip passed"
