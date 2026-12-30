@@ -1,6 +1,7 @@
 use crate::*;
 use worker::{End, Pulse, Request};
 fn wait(lease: &Lease, pool: &Pool) -> Result<Option<Job>> {
+    let mut report = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         if worker::cancelled() {
             return Ok(None);
@@ -8,42 +9,120 @@ fn wait(lease: &Lease, pool: &Pool) -> Result<Option<Job>> {
         if let Some(j) = lease.change(|s, i| Ok(s.admit(pool, i)))? {
             return Ok(Some(j));
         }
+        if std::time::Instant::now() >= report {
+            let reasons = lease.change(|s, i| {
+                let job = &s.jobs[i];
+                Ok(job
+                    .eligible
+                    .iter()
+                    .map(|name| {
+                        let reason = if s.blocked(job, name) {
+                            "reserved by owner"
+                        } else if job.retry_after.get(name).is_some_and(|at| *at > now()) {
+                            "retry pending"
+                        } else if !s.preferred(job).contains(name) {
+                            "another machine preferred"
+                        } else {
+                            "waiting for a slot"
+                        };
+                        format!("{name} ({reason})")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "))
+            })?;
+            eprintln!("cfleet: waiting for {reasons}");
+            report = std::time::Instant::now() + Duration::from_secs(60);
+        }
         thread::sleep(Duration::from_millis(100));
     }
 }
-fn pulse(lease: &Lease, pool: &Pool, estimate: Option<u64>) -> Result<Pulse> {
-    lease.change(|s, i| {
+fn pulse(
+    lease: &Lease,
+    pool: &Pool,
+    estimate: Option<u64>,
+    req: &Request,
+    job: &Job,
+    handoff: &mut handoff::Handoff,
+) -> Result<Pulse> {
+    let (mut pulse, choice) = lease.change(|s, i| {
         let j = &s.jobs[i];
         let name = j.machine.as_ref().unwrap();
-        let deadline = s.mine.get(name).and_then(|h| h.deadline);
+        let deadline = s
+            .mine
+            .get(name)
+            .and_then(|h| h.deadline)
+            .filter(|d| j.grant.as_ref() != Some(name) || *d > j.queued);
         let remaining = deadline.map(|d| d.saturating_sub(now()));
         let ran = now().saturating_sub(j.started.unwrap());
-        let mut stop = remaining == Some(0);
-        if let (Some(left), Some(expected)) = (remaining, estimate)
+        let free = s.free.as_ref().is_some_and(|(n, _)| n == name);
+        let rank = s
+            .jobs
+            .iter()
+            .filter(|o| {
+                o.machine.as_ref() == Some(name)
+                    && !o.quick
+                    && (o.started, &o.id) < (j.started, &j.id)
+            })
+            .count() as u32;
+        let choice = if let (Some(left), Some(expected)) = (remaining, estimate)
             && !j.here
+            && left > 0
             && expected > ran + left
-            && let Some((other, _)) = s.choose(pool, j)
         {
-            s.jobs[i].reserved = Some(other);
-            stop = true;
-        }
-        Ok(Pulse {
-            stop,
-            remaining_ms: remaining,
-        })
-    })
+            s.choose(pool, j)
+        } else {
+            None
+        };
+        Ok((
+            Pulse {
+                free,
+                rank,
+                stop: remaining == Some(0),
+                remaining_ms: remaining,
+            },
+            choice,
+        ))
+    })?;
+    if !pulse.stop && handoff.check(lease, pool, job, req, choice)? {
+        pulse.stop = true;
+    }
+    Ok(pulse)
 }
 pub fn here(home: &Path, pool: &Pool, h: Here) -> Result<i32> {
     worker::signals();
     ensure!(pool.machine[&pool.local].enabled, "local disabled");
+    let project = Project::load(None).ok().map(|(_, p)| p);
+    let name = h.project.unwrap_or_else(|| {
+        project
+            .as_ref()
+            .map_or_else(|| "here".into(), |p| p.name.clone())
+    });
+    valid(&name)?;
+    let cmd = h.argv.join(" ");
+    let gpu = h.kind.as_deref() == Some("gpu")
+        || (!h.no_gpu
+            && h.kind.is_none()
+            && pool.machine[&pool.local].os == "macos"
+            && !classify::compile_only(&cmd)
+            && project
+                .as_ref()
+                .and_then(|p| p.draws.as_ref())
+                .is_some_and(|r| regex::Regex::new(r).unwrap().is_match(&cmd)));
+    ensure!(
+        !gpu || pool.machine[&pool.local].gpu_slots > 0,
+        "no GPU slots"
+    );
     let job = Job {
-        project: "here".into(),
+        project: name,
+        gpu,
+        quick: h.quick,
         lane: "here".into(),
         label: h.what.unwrap_or_else(|| h.argv[0].clone()),
         eligible: vec![pool.local.clone()],
         want: h.threads,
         here: true,
         owner: h.owner,
+        allowed: h.allowed,
         alone: h.alone,
         fingerprint: files::hash(&serde_json::to_vec(&h.argv)?),
         ..Job::new()
@@ -54,8 +133,19 @@ pub fn here(home: &Path, pool: &Pool, h: Here) -> Result<i32> {
         job,
         env::current_dir()?,
         h.argv,
-        Map::new(),
-        limits::Policy::default(),
+        project.as_ref().map(|p| p.env.clone()).unwrap_or_default(),
+        limits::Policy {
+            old_locks: project.as_ref().and_then(|p| p.old_locks.clone()),
+            playing: project.and_then(|p| p.playing),
+            worker_account: pool.coordinator.is_some(),
+            gpu,
+            quick: h.quick,
+            lid_ok: h.lid_ok,
+            when_away: h.when_away,
+            normal: h.priority == "normal",
+            limit: h.quick.then_some(20),
+            ..Default::default()
+        },
     )
 }
 pub fn direct(home: &Path, pool: &Pool, q: Direct) -> Result<i32> {
@@ -75,7 +165,7 @@ pub fn direct(home: &Path, pool: &Pool, q: Direct) -> Result<i32> {
         vars.insert(k.into(), v.into());
     }
     let cmd = q.command.join(" ");
-    let gpu = !q.no_gpu && !classify::compile_only(&cmd);
+    let gpu = q.gpu_alone || (!q.no_gpu && !classify::compile_only(&cmd));
     let kind = if q.alone {
         "timing"
     } else if gpu {
@@ -103,6 +193,7 @@ pub fn direct(home: &Path, pool: &Pool, q: Direct) -> Result<i32> {
         quick: q.quick,
         want: q.threads,
         owner: q.owner,
+        allowed: q.allowed,
         alone: q.alone,
         fingerprint: files::hash(cmd.as_bytes()),
         ..Job::new()
@@ -113,6 +204,7 @@ pub fn direct(home: &Path, pool: &Pool, q: Direct) -> Result<i32> {
         lid_ok: q.lid_ok,
         normal: q.priority == "normal",
         playing: q.pause_rule,
+        old_locks: q.old_locks,
         limit: if q.quick {
             Some(q.limit.unwrap_or(20).min(20))
         } else {
@@ -131,6 +223,23 @@ pub fn direct(home: &Path, pool: &Pool, q: Direct) -> Result<i32> {
         policy,
     )
 }
+pub fn direct_record(job: Job, end: &End) -> Record {
+    let ended = now();
+    Record {
+        run_ms: ended.saturating_sub(job.started.unwrap()),
+        job,
+        ended,
+        peak_mb: end.peak_mb,
+        cpu_ms: end.cpu_ms,
+        paused_ms: end.paused_ms,
+        reading: end.reading.clone(),
+        how: end.how.clone(),
+        code: end.code,
+        sent_bytes: 0,
+        send_ms: 0,
+        fetch_ms: 0,
+    }
+}
 fn direct_job(
     home: &Path,
     pool: &Pool,
@@ -140,6 +249,32 @@ fn direct_job(
     env: Map<String, String>,
     mut policy: limits::Policy,
 ) -> Result<i32> {
+    // Join the central queue before taking any local slots. Otherwise
+    // waiters on an owner reservation can block the one allowed command.
+    let mut job = job;
+    let mut ticket = if job.here
+        && let Some(host) = &pool.coordinator
+    {
+        let local = &pool.machine[&pool.local];
+        let mut request = job.clone();
+        request.machine = Some(pool.local.clone());
+        request.threads = job
+            .want
+            .min(local.threads)
+            .min(local.most.unwrap_or(local.threads));
+        let Some(ticket) = ticket::Ticket::acquire(host, &mut request)? else {
+            if worker::cancelled() {
+                return Ok(worker::cancel_code());
+            }
+            eprintln!("cfleet: coordinator unavailable. No local work started.");
+            return Ok(75);
+        };
+        job.allowed = None;
+        job.want = request.threads;
+        Some(ticket)
+    } else {
+        None
+    };
     let lease = Lease::join(home, job)?;
     while let Some(job) = wait(&lease, pool)? {
         let name = job.machine.as_ref().unwrap();
@@ -156,6 +291,18 @@ fn direct_job(
             .transpose()?;
         policy.limits = machine.limits.clone();
         policy.free = lease.change(|s, _| Ok(s.free.as_ref().is_some_and(|(k, _)| k == name)))?;
+        if let Some(session) = &mut ticket {
+            let mut control = Pulse::default();
+            session.apply(&mut control);
+            if control.stop {
+                if let Some(session) = ticket.take() {
+                    let _ = session.finish(&End::new(250, "stopped"));
+                }
+                return Ok(250);
+            }
+            policy.free = control.free;
+            policy.rank = control.rank;
+        }
         let req = Request {
             policy: policy.clone(),
             demand: capacity::Demand::new(machine, &job, name),
@@ -174,7 +321,14 @@ fn direct_job(
             mirror,
             all: false,
         };
-        let status = worker::remote(host.zip(bin.as_deref()), &req, || pulse(&lease, pool, None))?;
+        let mut handoff = handoff::Handoff::default();
+        let status = worker::remote(host.zip(bin.as_deref()), &req, || {
+            let mut p = pulse(&lease, pool, None, &req, &job, &mut handoff)?;
+            if let Some(ticket) = &mut ticket {
+                ticket.apply(&mut p)
+            }
+            Ok(p)
+        })?;
         let result = home.join("results").join(&key);
         let end: End = if let Some(h) = host {
             let r = files::ssh(h)
@@ -189,23 +343,15 @@ fn direct_job(
             fs::remove_dir_all(&result)?;
             serde_json::from_slice(&data)?
         };
-        let ended = now();
-        lease.record(Record {
-            run_ms: ended.saturating_sub(job.started.unwrap()),
-            job: job.clone(),
-            ended,
-            peak_mb: end.peak_mb,
-            cpu_ms: end.cpu_ms,
-            paused_ms: end.paused_ms,
-            reading: end.reading,
-            how: end.how.clone(),
-            code: end.code,
-            sent_bytes: 0,
-            send_ms: 0,
-            fetch_ms: 0,
-        })?;
+        if end.how != "held"
+            && let Some(session) = ticket.take()
+            && let Err(e) = session.finish(&end)
+        {
+            eprintln!("cfleet: coordinator receipt unavailable ({e:#})")
+        }
+        lease.record(direct_record(job.clone(), &end))?;
         if worker::cancelled() {
-            return Ok(130);
+            return Ok(worker::cancel_code());
         }
         if end.how != "held" {
             return Ok(end.code);
@@ -219,7 +365,7 @@ fn direct_job(
             Ok(())
         })?;
     }
-    Ok(130)
+    Ok(worker::cancel_code())
 }
 struct Work<'a> {
     home: &'a Path,
@@ -264,6 +410,7 @@ impl Work<'_> {
         } else {
             let dir = self.home.join("incoming").join(key);
             mkdir(&dir)?;
+            mkdir(&self.home.join("mirrors").join(&self.mirror))?;
             (None, dir.to_str().context("invalid path")?.to_owned())
         };
         let sent = files::sync(
@@ -287,7 +434,11 @@ impl Work<'_> {
         let end = match uploaded {
             Err(e) => {
                 eprintln!("cfleet: {name}: {e:#}");
-                End::new(253, "not sent")
+                if e.is::<worker::Offline>() {
+                    End::new(75, "offline")
+                } else {
+                    End::new(253, "not sent")
+                }
             }
             Ok((bin, _)) => {
                 let (free, rank) = lease.change(|s, i| {
@@ -308,6 +459,8 @@ impl Work<'_> {
                     seed: self.project.seed.clone(),
                     demand: capacity::Demand::new(machine, j, name),
                     policy: limits::Policy {
+                        nested: lease.nested(),
+                        worker_account: false,
                         quick: t.quick,
                         away: t.away,
                         when_away: t.when_away,
@@ -319,6 +472,7 @@ impl Work<'_> {
                         gpu: j.gpu,
                         wait_ms: now().saturating_sub(j.queued),
                         playing: self.project.playing.clone(),
+                        old_locks: self.project.old_locks.clone(),
                         limit: if t.quick {
                             Some(t.limit.unwrap_or(20).min(20))
                         } else {
@@ -331,8 +485,6 @@ impl Work<'_> {
                     env: self.env.clone(),
                     all: self.task.fetch.is_some(),
                     argv: vec![
-                        "sh".into(),
-                        "-c".into(),
                         self.task
                             .command
                             .replace("{threads}", &j.threads.to_string()),
@@ -344,8 +496,13 @@ impl Work<'_> {
                 {
                     eprintln!("cfleet: {e}")
                 }
-                let estimate = usual(log, j, name);
-                let beat = || pulse(lease, self.pool, estimate);
+                let estimate = if lease.nested() {
+                    None
+                } else {
+                    usual(log, j, name)
+                };
+                let mut handoff = handoff::Handoff::default();
+                let mut beat = || pulse(lease, self.pool, estimate, &req, j, &mut handoff);
                 let done = if beat()?.stop || worker::cancelled() {
                     return self.stopped_before_start(j, lease, sent.saturating_sub(start));
                 } else {
@@ -374,7 +531,7 @@ impl Work<'_> {
                         }
                         Err(e) => {
                             if i == 2 {
-                                eprintln!("cfleet: {e:#}; retry with cfleet fetch {}", j.lane)
+                                eprintln!("cfleet: {e:#}")
                             } else {
                                 thread::sleep(Duration::from_millis(150))
                             }
@@ -388,7 +545,7 @@ impl Work<'_> {
                     eprintln!("cfleet: {e}")
                 }
                 fetched = now().saturating_sub(before);
-                result.unwrap_or_else(|| {
+                let end = result.unwrap_or_else(|| {
                     let code = done.unwrap_or(255);
                     // A failure of the file channel says nothing about whether
                     // the command ran. Read the independent completion record.
@@ -408,7 +565,20 @@ impl Work<'_> {
                             "not fetched",
                         )
                     }
-                })
+                });
+                if end.how == "lost" {
+                    // An unacknowledged attempt may be replayed. Never mix
+                    // its output into the replacement via a later fetch.
+                    let path = receipt.path(self.home);
+                    let claim = fs::File::open(&path)?;
+                    claim.try_lock().context("results being collected")?;
+                    let abandoned = self.home.join("unconfirmed");
+                    mkdir(&abandoned)?;
+                    fs::rename(path, abandoned.join(&receipt.key))?;
+                } else if end.how == "not fetched" {
+                    eprintln!("cfleet: retry with cfleet fetch {}", j.lane);
+                }
+                end
             }
         };
         lease.record(Record {
@@ -466,6 +636,7 @@ pub fn task(
         cuda,
         quick: t.quick,
         owner: t.owner,
+        allowed: t.allowed.clone(),
         alone: t.alone,
         why: t.why.clone(),
         fingerprint: files::hash(&serde_json::to_vec(&(&t.command, &project.env))?),
@@ -488,13 +659,25 @@ pub fn task(
     {
         j.eligible
             .sort_by_key(|n| Some(n) != last.job.machine.as_ref());
+        j.warm = last
+            .job
+            .machine
+            .clone()
+            .filter(|name| j.eligible.contains(name) && !pool.machine[name].leaves);
     }
     if plan {
-        let prediction = edit(home, |s| Ok(history::placement(s, pool, &j, &reasons)))?;
+        let prediction = edit(home, |s| {
+            s.authorize(&mut j)?;
+            Ok(history::placement(s, pool, &j, &reasons))
+        })?;
         output(prediction, as_json);
         return Ok(if j.eligible.is_empty() { 1 } else { 0 });
     }
     ensure!(!j.eligible.is_empty(), "no eligible machines: {reasons:?}");
+    ensure!(
+        !home.canonicalize()?.starts_with(&root),
+        "CFLEET_HOME must be outside the project"
+    );
     let tmp = tempfile::tempdir_in(home)?;
     let stage = tmp.path().join("snapshot");
     if t.quick {
@@ -535,12 +718,27 @@ pub fn task(
         prefix,
         mirror,
     };
+    if let Some(parent) = Lease::parent(home, pool, &mut j)? {
+        let mirrors = env::var("CFLEET_MIRRORS").unwrap_or_default();
+        ensure!(
+            !mirrors.split(':').any(|v| v == work.mirror),
+            "nested run cannot reuse an active lane"
+        );
+        let end = work.attempt(&parent, &j, &log)?;
+        return Ok(if worker::cancelled() {
+            worker::cancel_code()
+        } else {
+            end.code
+        });
+    }
     let lease = Lease::join(home, j)?;
     let mut failed = 0;
+    let mut offline_since = None;
+    let mut offline = std::collections::BTreeSet::new();
     while let Some(job) = wait(&lease, pool)? {
         let end = work.attempt(&lease, &job, &log)?;
         if worker::cancelled() {
-            return Ok(130);
+            return Ok(worker::cancel_code());
         }
         if end.how == "lost" {
             // With no completion acknowledgement the old worker can still
@@ -549,12 +747,26 @@ pub fn task(
             eprintln!("cfleet: worker disconnected; waiting for the previous lease to expire");
             while std::time::Instant::now() < until {
                 if worker::cancelled() {
-                    return Ok(130);
+                    return Ok(worker::cancel_code());
                 }
                 thread::sleep(Duration::from_millis(100));
             }
         }
+        if end.how != "offline" {
+            offline_since = None;
+            offline.clear();
+        }
         match end.how.as_str() {
+            "offline" => {
+                offline.insert(job.machine.clone().unwrap());
+                let start = offline_since.get_or_insert_with(std::time::Instant::now);
+                if offline.len() == job.eligible.len()
+                    && start.elapsed().as_secs() >= pool.offline_wait_secs.unwrap_or(180)
+                {
+                    eprintln!("cfleet: no eligible worker answered");
+                    return Ok(75);
+                }
+            }
             "not sent" => {
                 failed += 1;
                 if failed >= 3 {
@@ -568,10 +780,16 @@ pub fn task(
         lease.change(|s, i| {
             let j = &mut s.jobs[i];
             let old = j.machine.take().unwrap();
+            if end.how == "stopped" || end.how == "lost" {
+                j.grant = None;
+                j.allowed = None;
+            }
             if end.how == "held" || end.how == "graphics unavailable" {
                 j.retry_after.insert(old, now() + 1500);
             } else if end.how == "lost" {
                 j.retry_after.insert(old, now() + 60_000);
+            } else if end.how == "offline" {
+                j.retry_after.insert(old, now() + 15_000);
             } else if end.how == "not sent" {
                 j.retry_after.insert(old, now() + 1000);
             }
@@ -583,5 +801,5 @@ pub fn task(
             Ok(())
         })?;
     }
-    Ok(130)
+    Ok(worker::cancel_code())
 }

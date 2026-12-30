@@ -43,7 +43,7 @@ impl Demand {
         let mut used = 0;
         let mut cores = self.cores;
         for o in others.iter().filter(|o| !o.quick) {
-            if self.alone || self.cuda && o.cuda {
+            if self.alone || (self.cuda && o.gpu || self.gpu && o.cuda) {
                 return false;
             }
             n += 1;
@@ -83,6 +83,7 @@ impl Demand {
 }
 pub struct Permit {
     _file: File,
+    _legacy: Vec<File>,
     path: PathBuf,
 }
 impl Drop for Permit {
@@ -92,6 +93,15 @@ impl Drop for Permit {
 }
 impl Permit {
     pub fn acquire(base: &Path, req: &worker::Request) -> Result<Option<Self>> {
+        Self::reserve(base, &req.key, &req.demand, &req.policy)
+    }
+    pub fn reserve(
+        base: &Path,
+        key: &str,
+        demand: &Demand,
+        policy: &limits::Policy,
+    ) -> Result<Option<Self>> {
+        valid(key)?;
         let dir = base.join("active");
         mkdir(&dir)?;
         let mutex = File::options()
@@ -115,13 +125,62 @@ impl Permit {
                 Err(e) => return Err(e.into()),
             }
         }
-        if !req.demand.fits(&active, &req.policy.limits) {
+        if !demand.fits(&active, &policy.limits) {
             return Ok(None);
         }
-        let path = dir.join(&req.key);
+        let mut legacy = Vec::new();
+        if !demand.quick
+            && let Some(prefix) = &policy.old_locks
+        {
+            let Some(quiet) = try_legacy(prefix, "quiet")? else {
+                return Ok(None);
+            };
+            for slot in ["1", "2", "3"] {
+                if let Some(file) = try_legacy(prefix, slot)? {
+                    legacy.push(file);
+                    if !demand.alone {
+                        break;
+                    }
+                } else if demand.alone {
+                    return Ok(None);
+                }
+            }
+            if legacy.is_empty() {
+                return Ok(None);
+            }
+            if demand.alone {
+                legacy.push(quiet)
+            }
+        }
+        let path = dir.join(key);
         let mut file = File::create_new(&path)?;
         file.lock()?;
-        file.write_all(&serde_json::to_vec(&req.demand)?)?;
-        Ok(Some(Self { _file: file, path }))
+        file.write_all(&serde_json::to_vec(demand)?)?;
+        Ok(Some(Self {
+            _file: file,
+            path,
+            _legacy: legacy,
+        }))
     }
+}
+
+// Older queue clients unlink the file before releasing the lock. Verify
+// that the acquired descriptor still names the current file.
+fn try_legacy(prefix: &str, slot: &str) -> Result<Option<File>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let path = format!("{prefix}-{slot}.lock");
+    let f = File::options()
+        .create(true)
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)?;
+    match f.try_lock() {
+        Ok(()) => (),
+        Err(fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let held = f.metadata()?;
+    Ok(fs::symlink_metadata(&path)
+        .is_ok_and(|now| (held.dev(), held.ino()) == (now.dev(), now.ino()))
+        .then_some(f))
 }

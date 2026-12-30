@@ -6,7 +6,7 @@ Run builds, tests and other commands across your own machines. `cfleet` admits w
 
 ## Try a local job
 
-Build with stable Rust (edition 2024), Git, tar, rsync and OpenSSH. Use a new directory for the demo. Nothing is installed on your PATH.
+Build with stable Rust (edition 2024), Git, tar, rsync 3 and OpenSSH. Use a new directory for the demo. Nothing is installed on your PATH.
 
 ```sh
 cargo build --locked
@@ -46,9 +46,15 @@ may = ["cpu"]
 order = -1
 ```
 
-Lower order wins. Each machine has a total thread budget and a slot limit. A job can start with half its capped request. `gpu_slots` limits concurrent GPU jobs. `may` accepts cpu, draw, timing and cuda. A machine can also specify `enabled = false` or a `never` regex. The inventory describes configured capacity. It does not measure unrelated load.
+Lower order wins. Each machine has a total thread budget and a slot limit. A job can start with half its capped request. `gpu_slots` limits concurrent GPU jobs. `may` accepts cpu, draw, timing and cuda. A machine can also specify `enabled = false` or a `never` regex. Use `status --probe` to sample current CPU, memory and power readings. Probing connects to enabled machines and may upload a worker. Plain `status` and `where` read coordinator state only.
 
-SSH uses the system client and existing host verification. The worker account needs a POSIX shell, rsync and either sha256sum or shasum. The first run uploads an executable into the account's private cache, checks its SHA-256 digest and runs it over SSH. It exits with the job. No service or manual worker installation is required. A same-platform worker reuses the coordinator build. For other targets, supply a matching build from this revision at `$CFLEET_HOME/workers/<os>-<arch>/cfleet` (linux or macos, x86_64 or aarch64). Cross-platform release bundles are still pending.
+An optional `[machine.builder.limits]` table supports `min_memory_percent`, `min_disk_gb`, `max_cache_gb`, `cores` and `max_jobs`. The last two let measured CPU demand admit additional work. Linux narrows CPU affinity to the allocation and can also use `systemd_scope = true` on a host with a working user manager. On macOS, `mains_only`, `battery_grace_secs`, `max_heat`, `max_restarts`, `away_secs` and `present_slots` control power, graphics and owner activity. A configured `activity_file` must contain `idle` and be refreshed within 30 seconds.
+
+Set `leaves = true` for an intermittent worker only when jobs can be replayed after losing the SSH connection. An unacknowledged attempt goes into `unconfirmed/` and is excluded from later result collection. The coordinator waits for the previous heartbeat lease to expire before retrying. Set top-level `offline_wait_secs` to adjust the default 180-second retry window for unreachable workers.
+
+SSH uses the system client and existing host verification. The worker account needs a POSIX shell, Bash on Linux or zsh on macOS, rsync 3 and either sha256sum or shasum. The first run uploads an executable into the account's private cache, checks its SHA-256 digest and runs it over SSH. It exits with the job. No service or manual worker installation is required. A same-platform worker reuses the coordinator build. For other targets, supply a matching build from this revision at `$CFLEET_HOME/workers/<os>-<arch>/cfleet` (linux or macos, x86_64 or aarch64). Cross-platform release bundles are still pending.
+
+For people who also work directly on a worker, an optional top-level `coordinator = "scheduler"` SSH alias enables coordinated `here` calls. Configure the same machine name and capacity on both sides. The coordinator must have this build at `~/.local/bin/cfleet`. Local commands keep their input, paths and environment on the worker. Admission, revocation and accounting travel over one SSH session. If the coordinator is unreachable, `status` and `ledger` show local records. New coordinated work and owner changes return 75. Use `here status` or `here ledger` for explicitly local reports.
 
 ## Project settings
 
@@ -75,9 +81,13 @@ builder = '^render '
 MODE = "test"
 ```
 
-Unlisted lanes send the filtered working tree. Listed lanes start with the Git archive of HEAD and replace the listed paths from the working tree, including deletions. `--also` adds another path. `stage` lets you inspect a snapshot outside the source tree. The filters are documented in [SECURITY.md](SECURITY.md).
+Unlisted lanes send the filtered working tree. Listed lanes start with the Git archive of HEAD and replace the listed paths from the working tree, including deletions. `--also "src tests"` adds paths to nonempty lanes. Empty lists always send HEAD. Use `stage <lane> <new-folder>` or `stage <root> <new-folder> own [paths...]` to prepare inputs and `run <lane> --from <folder> '<command>'` to reuse them. `stage` lets you inspect a snapshot outside the source tree. The filters are documented in [SECURITY.md](SECURITY.md).
 
 A remote Linux worker needs an explicit declaration through `linux`, matching requirements (including `any`), or a reasoned pin. A pin cannot override a capability, project or worker restriction. `where` reports a local prediction and does not connect to workers.
+
+Job scripts see `CFLEET_MACHINE`, `CFLEET_THREADS` and their `FLEET_*` equivalents. `--env NAME=value` overrides a project default. Values beginning with `~/` expand on the worker. Pass `--why` with a pin to record the reason. `--quick` inspects a mirror without updating files, with a 20-second maximum. `queue <machine> --dir <folder> -- '<command>'` runs directly in an existing directory.
+
+Use `seed` for a relative cache folder copied from another lane when a mirror is cold. Immutable GPU assets require the same `shared` path in both the project and inventory. A regular worker contributes assets and an intermittent worker receives them. The optional `playing` shell command pauses work while it returns success. `tools` identifies additional rendering commands and `old_locks` names a legacy slot lock prefix.
 
 ## Operate the queue
 
@@ -96,18 +106,18 @@ cfleet ledger 24 --ends --files --repeats
 ```
 
 - `mine` blocks new admissions. With `--in`, a job expected to overrun seeks a replacement slot first. The estimate uses successful attempts from the past 14 days. Unknown durations run up to the deadline. `--now` requests cancellation immediately. The supervisor polls for changes. Network delays can affect enforcement.
+- `--owner` prioritizes work. `--allowed "reason"` records the owner's permission for one job to use a reserved machine. If several are reserved, select one with `--on`. A later owner deadline applies to this job too.
 - Jobs stopped for the owner restart from their original snapshot. Work in memory is lost. A pinned job waits until its machine is released. A stopped `here` command returns 250 for its caller to handle.
 - `avoid` is a temporary project preference that also applies to waiting jobs. An explicit pin or a sole eligible machine still works. `free` prefers a machine across projects. An owner reservation clears that preference.
 - Changed regular files in `out/` come back to the caller under `out/<lane>/` after the command. Use `--fetch all` for all results. A failed transfer leaves a receipt for `cfleet fetch <lane>`. Exit 252 denotes a missing result, 253 an exhausted send retry. Check the ledger's ending because the command can return those same codes.
 - Jobs can restart. Only use restartable commands. The [security notes](SECURITY.md) describe trust, retention and operating limits.
 
+## Installation and rollback
+
+Running the built executable requires no installation. To try an independent versioned installation, choose an empty absolute prefix. `cfleet install --prefix <prefix>` makes a managed launcher in its `bin/` directory. Use `cfleet version --prefix <prefix>` to inspect builds. Add `--back`, `--use <digest>` or `--uninstall` to the install command to roll back, select a build or remove the launcher. Builds and user data stay on disk. Only an explicit `--skill-dir <directory>` installs the optional assistant instructions.
+
 ## Development
 
-```sh
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked -- --test-threads=3
-scripts/test-ssh
-```
+Run `scripts/test` on the host for formatting, linting and all Rust tests. The suite creates disposable state and SSH stand-ins. It replays the checked-in reference cases and exercises Linux and macOS target selection on the same host. No second computer, service, private checkout or cloud runner is required.
 
-The Rust tests create temporary homes and a local SSH stand-in. The optional Linux script needs a debug build and an unprivileged OpenSSH server executable. It connects one-shot processes over a pipe with fresh keys. It opens no network listener.
+For an optional real OpenSSH check, run `cargo build --locked` and `scripts/test-ssh`. The script runs a one-shot local sshd through a pipe with disposable keys. It opens no port. See [the test checklist](docs/parity.md) for the comparison method and the limits of these checks.

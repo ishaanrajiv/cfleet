@@ -4,6 +4,7 @@ use std::{os::unix::process::CommandExt, process::Stdio, time::Instant};
 #[derive(Default, Clone, Serialize, Deserialize, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
+    pub systemd_scope: bool,
     pub min_memory_percent: u32,
     pub min_disk_gb: u64,
     pub max_cache_gb: u64,
@@ -17,10 +18,15 @@ pub struct Limits {
     pub accepted_restart: Option<String>,
     pub cores: Option<f64>,
     pub max_jobs: Option<u32>,
+    pub activity_file: Option<PathBuf>,
 }
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Policy {
     pub limits: Limits,
+    #[serde(default)]
+    pub nested: bool,
+    #[serde(default)]
+    pub worker_account: bool,
     pub quick: bool,
     pub lid_ok: bool,
     pub normal: bool,
@@ -28,6 +34,7 @@ pub struct Policy {
     pub when_away: bool,
     pub free: bool,
     pub playing: Option<String>,
+    pub old_locks: Option<String>,
     pub wait_ms: u64,
     pub limit: Option<u64>,
     pub gpu: bool,
@@ -44,6 +51,7 @@ pub struct Reading {
     pub restarts: u32,
     pub boot: u64,
     pub playing: bool,
+    pub unavailable: bool,
 }
 fn capture(cmd: &str, args: &[&str]) -> String {
     Command::new(cmd)
@@ -89,11 +97,21 @@ fn rule(text: &str) -> Option<bool> {
 }
 impl Reading {
     pub fn observe(l: &Limits) -> Self {
+        Self::sample(l, env::consts::OS, Path::new("/"), capture)
+    }
+    // Keep the source of OS data replaceable without adding a production
+    // environment override for power or activity checks.
+    fn sample(
+        l: &Limits,
+        os: &str,
+        root: &Path,
+        capture: impl Fn(&str, &[&str]) -> String,
+    ) -> Self {
         let mut r = Self {
             idle: u64::MAX,
             ..Default::default()
         };
-        if cfg!(target_os = "macos") {
+        if os == "macos" {
             r.battery = !capture("pmset", &["-g", "batt"]).contains("AC Power");
             r.idle = number(
                 &capture("ioreg", &["-c", "IOHIDSystem", "-d", "4"]),
@@ -114,7 +132,7 @@ impl Reading {
             }
             if l.max_restarts.is_some() {
                 r.boot = number(&capture("sysctl", &["-n", "kern.boottime"]), "sec =");
-                r.restarts = fs::read_dir("/Library/Logs/DiagnosticReports")
+                r.restarts = fs::read_dir(root.join("Library/Logs/DiagnosticReports"))
                     .into_iter()
                     .flatten()
                     .flatten()
@@ -128,9 +146,17 @@ impl Reading {
                     .count() as u32;
             }
         } else if l.min_memory_percent > 0 {
-            let info = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+            let info = fs::read_to_string(root.join("proc/meminfo")).unwrap_or_default();
             r.memory =
                 (100 * number(&info, "MemAvailable:") / number(&info, "MemTotal:").max(1)) as u32;
+        }
+        if let Some(file) = &l.activity_file {
+            let recent = fs::metadata(file)
+                .and_then(|s| s.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|d| d.as_secs() < 30);
+            r.unavailable = !recent || !fs::read_to_string(file).is_ok_and(|s| s.trim() == "idle");
         }
         if l.min_disk_gb > 0 {
             r.disk = capture("df", &["-Pk", "."])
@@ -159,6 +185,13 @@ impl Policy {
         let l = &self.limits;
         if self.quick {
             return Run;
+        }
+        if r.unavailable {
+            return if running {
+                Stop
+            } else {
+                Wait("owner activity or missing heartbeat")
+            };
         }
         if r.playing {
             return Wait("foreground application");
@@ -215,6 +248,10 @@ impl Monitor {
             pause_since: None,
         }
     }
+    pub fn refresh(&mut self, free: bool, rank: u32) {
+        self.policy.free = free;
+        self.policy.rank = rank;
+    }
     pub fn update(&mut self, running: bool) -> &Decision {
         if Instant::now() >= self.next {
             self.reading = Reading::observe(&self.policy.limits);
@@ -246,6 +283,87 @@ impl Monitor {
         &self.decision
     }
 }
+fn cpu_ticks() -> Option<(u64, u64)> {
+    let text = fs::read_to_string("/proc/stat").ok()?;
+    parse_ticks(&text)
+}
+fn parse_ticks(text: &str) -> Option<(u64, u64)> {
+    let ticks: Vec<u64> = text
+        .lines()
+        .next()?
+        .split_whitespace()
+        .skip(1)
+        .take(8)
+        .map(|v| v.parse().ok())
+        .collect::<Option<_>>()?;
+    let total = ticks.iter().sum::<u64>();
+    Some((total - ticks.get(3)? - ticks.get(4)?, total))
+}
+pub fn inspect() -> Value {
+    let first = cpu_ticks();
+    let reading = Reading::observe(&Limits {
+        min_memory_percent: 1,
+        min_disk_gb: 1,
+        max_restarts: Some(0),
+        ..Default::default()
+    });
+    let cores = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as u64;
+    let (memory, busy) = if let Some((old, total)) = first {
+        let memory = number(
+            &fs::read_to_string("/proc/meminfo").unwrap_or_default(),
+            "MemTotal:",
+        ) * 1024;
+        thread::sleep(Duration::from_millis(300));
+        let busy = cpu_ticks().map(|(n, t)| {
+            cores as f64 * n.saturating_sub(old) as f64 / t.saturating_sub(total).max(1) as f64
+        });
+        (memory, busy)
+    } else {
+        let memory = capture("sysctl", &["-n", "hw.memsize"])
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        let busy = capture("ps", &["-A", "-o", "%cpu="])
+            .lines()
+            .filter_map(|s| s.trim().parse::<f64>().ok())
+            .sum::<f64>()
+            / 100.;
+        (memory, Some(busy.min(cores as f64)))
+    };
+    json!({"on":true,"cores":cores,"cores_used":busy,"memory":memory,
+           "memory_used":memory/100*u64::from(100u32.saturating_sub(reading.memory)),"readings":reading})
+}
+pub fn probe(home: &Path, pool: &Pool, machines: &mut [Value]) {
+    thread::scope(|scope| {
+        for row in machines {
+            let name = row["name"].as_str().unwrap();
+            let m = &pool.machine[name];
+            if !m.enabled {
+                row["on"] = json!(false);
+                continue;
+            }
+            scope.spawn(move || {
+                let result = (|| -> Result<Value> {
+                    if let Some(host) = &m.ssh {
+                        let bin = worker::prepare(home, host, "probe", &m.os)?;
+                        let out = files::ssh(host)
+                            .arg(format!("exec {bin} __inspect"))
+                            .output()?;
+                        ensure!(out.status.success(), "no worker response");
+                        Ok(serde_json::from_slice(&out.stdout)?)
+                    } else {
+                        Ok(inspect())
+                    }
+                })();
+                match result {
+                    Ok(Value::Object(fields)) => row.as_object_mut().unwrap().extend(fields),
+                    _ => row["on"] = json!(false),
+                }
+            });
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,5 +423,104 @@ mod tests {
         assert_eq!(p.decide(&r, false), Run);
         r.boot = 1;
         assert_eq!(p.decide(&r, false), Stop);
+    }
+
+    #[test]
+    fn darwin_commands_and_restart_reports_drive_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reports = tmp.path().join("Library/Logs/DiagnosticReports");
+        fs::create_dir_all(&reports).unwrap();
+        for (name, time) in [
+            ("old.gpuRestart", 1),
+            ("active.gpuRestart", 200),
+            ("other.ips", 200),
+        ] {
+            fs::File::create(reports.join(name))
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(time))
+                .unwrap();
+        }
+        let mut policy = Policy {
+            gpu: true,
+            limits: Limits {
+                min_memory_percent: 20,
+                min_disk_gb: 4,
+                max_heat: Some(1),
+                max_restarts: Some(0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let sample = |power: &str, heat: &str| {
+            Reading::sample(&policy.limits, "macos", tmp.path(), |cmd, args| {
+                match (cmd,args) {
+                ("pmset",["-g","batt"]) => power,
+                ("ioreg",["-c","IOHIDSystem","-d","4"]) => r#""HIDIdleTime" = 720345600000"#,
+                ("ioreg",["-r","-k","AppleClamshellState","-d","1"]) => r#""AppleClamshellState" = Yes"#,
+                ("notifyutil", ["-g","com.apple.system.thermalpressurelevel"]) => heat,
+                ("memory_pressure",["-Q"]) => "System-wide memory free percentage: 42%",
+                ("sysctl",["-n","kern.boottime"]) => "{ sec = 100, usec = 42 }",
+                ("df",["-Pk","."]) => "Filesystem 1024-blocks Used Available Capacity Mounted on\nfixture 10485760 2097152 8388608 20% /",
+                _=>panic!("unexpected {cmd} {args:?}")
+            }.into()
+            })
+        };
+        let on_battery = sample("Now drawing from 'Battery Power'", "level 0");
+        let hot = sample("Now drawing from 'AC Power'", "level 2");
+        let normal = sample("Now drawing from 'AC Power'", "level 0");
+        assert!(on_battery.lid && on_battery.battery);
+        assert_eq!(
+            (
+                normal.idle,
+                normal.memory,
+                normal.disk,
+                normal.boot,
+                normal.restarts
+            ),
+            (720, 42, 8, 100, 1)
+        );
+        assert_eq!(policy.decide(&normal, false), Stop);
+        policy.limits.accepted_restart = Some("100:1".into());
+        assert_eq!(policy.decide(&on_battery, false), Wait("battery"));
+        assert_eq!(policy.decide(&hot, true), Wait("thermal pressure"));
+        assert_eq!(policy.decide(&normal, false), Run);
+    }
+
+    #[test]
+    fn linux_procfs_and_stale_activity_drive_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join("proc")).unwrap();
+        fs::write(
+            tmp.path().join("proc/meminfo"),
+            "MemTotal: 100000 kB\nMemAvailable: 27000 kB\n",
+        )
+        .unwrap();
+        let file = tmp.path().join("activity");
+        fs::write(&file, "idle").unwrap();
+        let policy = Policy {
+            limits: Limits {
+                min_memory_percent: 30,
+                activity_file: Some(file.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let sample = || {
+            Reading::sample(&policy.limits, "linux", tmp.path(), |cmd, _| {
+                panic!("unexpected {cmd}")
+            })
+        };
+        assert_eq!(sample().memory, 27);
+        assert_eq!(policy.decide(&sample(), false), Wait("free memory"));
+        fs::File::open(&file)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(policy.decide(&sample(), true), Stop);
+        assert_eq!(
+            parse_ticks("cpu  12 1 4 75 5 0 2 1 100 0\ncpu0 1"),
+            Some((20, 100))
+        );
+        assert_eq!(parse_ticks("cpu  12 no 4 75 5"), None);
     }
 }

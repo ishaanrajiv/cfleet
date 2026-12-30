@@ -57,8 +57,17 @@ pub fn valid(name: &str) -> Result<()> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pool {
+    pub coordinator: Option<String>,
+    pub offline_wait_secs: Option<u64>,
     pub local: String,
     pub machine: Map<String, Machine>,
+}
+fn ssh_alias(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('-')
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"@._-".contains(&b))
 }
 fn yes() -> bool {
     true
@@ -98,6 +107,9 @@ impl Pool {
             .context("read machines.toml (run cfleet init first)")?;
         let pool: Self = toml::from_str(&raw)?;
         pool.check(&pool.local)?;
+        if let Some(host) = &pool.coordinator {
+            ensure!(ssh_alias(host), "invalid coordinator SSH alias");
+        }
         let mut hosts = std::collections::BTreeSet::new();
         for (name, m) in &pool.machine {
             ensure!(name != "auto", "auto is reserved");
@@ -110,6 +122,10 @@ impl Pool {
                 m.threads > 0 && m.slots > 0 && m.most != Some(0),
                 "{name}: invalid capacity"
             );
+            ensure!(
+                !m.limits.systemd_scope || m.os == "linux",
+                "{name}: systemd_scope needs Linux"
+            );
             if *name == pool.local {
                 ensure!(
                     m.ssh.is_none() && m.os == env::consts::OS,
@@ -117,15 +133,7 @@ impl Pool {
                 )
             } else {
                 let host = m.ssh.as_deref().context("remote requires an ssh alias")?;
-                ensure!(
-                    hosts.insert(host)
-                        && !host.is_empty()
-                        && !host.starts_with('-')
-                        && host
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"@._-".contains(&b)),
-                    "invalid ssh target"
-                )
+                ensure!(hosts.insert(host) && ssh_alias(host), "invalid ssh target")
             }
             if let Some(may) = &m.may {
                 ensure!(
@@ -206,6 +214,7 @@ impl Project {
             .needs
             .values()
             .chain(p.only.values())
+            .chain(p.tools.iter())
             .chain(p.draws.iter())
             .chain(p.never_draws.iter())
             .chain(p.linux.iter())
@@ -218,10 +227,10 @@ impl Project {
         valid(&t.lane)?;
         if let Some(name) = &t.on {
             pool.check(name)?;
-            ensure!(
-                t.why.as_ref().is_some_and(|s| !s.trim().is_empty()),
-                "give a reason for --on"
-            )
+            if !t.quick && t.allowed.is_none() && t.why.as_ref().is_none_or(|s| s.trim().is_empty())
+            {
+                eprintln!("cfleet: pinned to {name}. Add --why to record the reason.");
+            }
         }
         let restricted = std::iter::once(t.command.clone())
             .chain(self.env.iter().map(|(k, v)| format!("{k}={v}")))
@@ -254,7 +263,8 @@ impl Project {
             || (!t.no_gpu
                 && t.kind.is_none()
                 && !classify::compile_only(&t.command)
-                && (self.draws.as_deref().is_some_and(matches)
+                && (self.tools.as_deref().is_some_and(matches)
+                    || self.draws.as_deref().is_some_and(matches)
                     || (mac && !self.never_draws.as_deref().is_some_and(matches))));
         let kind = if cuda {
             "cuda"

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Exercise a caller-supplied reference checkout without using its inventory or installation."""
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -38,18 +37,7 @@ mirrors = "m"
     env = dict(HOME=tmp, TMPDIR=tmp, PATH=f"{old}/bin:/usr/bin:/bin",
                CFLEET_HOME=f"{base}/state", FLEET_HINTS="0",
                PYTHONDONTWRITEBYTECODE="1", FLEET_STATE=f"{base}/other")
-    cases = [
-        ["lane", "unlisted"], ["lane", "head"], ["lane", "own"],
-        ["here", "-t", "3", "--", "sh", "-c", 'echo {threads}:$FLEET_THREADS'],
-        ["here", "-t", "9", "--", "echo", "{threads}"],
-        ["here", "--", "sh", "-c", "exit 7"],
-        ["run", "unlisted", "-t", "2", "echo {threads}; cat a; echo result > out/file"],
-        ["run", "head", "cat a b; echo old > out/file; exit 75"],
-        ["run", "own", "--env", "X=with spaces", 'cat a b; echo "$X"; echo new > out/file'],
-        ["run", "own", "echo new > out/file"],
-        ["run", "unlisted", "exit 250"],
-        ["run", "unlisted", "exit 255"],
-    ]
+    cases = [row["args"] for row in json.loads((root / "tests/reference.json").read_text())]
     def sample(cmd, name):
         project = base / name
         project.mkdir()
@@ -69,14 +57,38 @@ mirrors = "m"
         rows = []
         for args in cases:
             shutil.rmtree(project / "out", ignore_errors=True)
+            if args[0]=="stage":
+                folder = project / args[2]
+                shutil.rmtree(folder, ignore_errors=True)
             p = run(cmd, *args)
             outputs = {str(f.relative_to(project)):f.read_text()
                        for f in (project/"out").rglob("*") if f.is_file()}
-            rows.append((p.returncode,p.stdout,outputs))
+            if args[0]=="stage":
+                outputs = {key:(folder/key).read_text() for key in ("a","b") if (folder/key).is_file()}
+            result=p.stdout
+            if "--json" in args and p.returncode==0:
+                payload=json.loads(result)
+                if args[0]=="where":
+                    result=(payload["goes"] is not None,payload["needs"],[(m["can"],m["free"]) for m in payload["machines"]])
+                elif args[0]=="status":
+                    result=[(m["running"],m["queued"]) for m in payload["machines"]]
+                elif args[0]=="ledger":
+                    items=payload["jobs"] if name=="cfleet" else next(iter(payload.values()))
+                    result=sorted(r["code"] for r in items if r.get("started"))
+                elif args[0]=="mine":
+                    result=payload["mine"]
+                else:
+                    result=payload
+            rows.append((p.returncode,result,outputs))
             if p.returncode == 1:
                 print(p.stderr.decode()[-600:])
         return rows
     want = sample(old / "bin/fleet", "fleet")
+    if "--fixture" in sys.argv[2:]:
+        # Regenerate locally and inspect before copying the snapshot into tests.
+        rows = [{"args":args,"code":code,"stdout":out.decode() if isinstance(out,bytes) else out,"outputs":files}
+                for args,(code,out,files) in zip(cases,want)]
+        (root/"target/reference.json").write_text("[\n" + ",\n".join("  " + json.dumps(r) for r in rows) + "\n]\n")
     got = sample(binary, "cfleet")
     errors = 0
     for case, ref, actual in zip(cases, want, got):

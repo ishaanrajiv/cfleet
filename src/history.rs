@@ -81,7 +81,11 @@ pub fn estimate(log: &[Record], j: &Job, name: &str) -> Estimate {
 pub fn forecast(s: &State, pool: &Pool, j: &Job, name: &str) -> u64 {
     let m = &pool.machine[name];
     let at = now();
-    let mut elapsed = s.mine.get(name).map_or(0, |h| h.until.saturating_sub(at));
+    let mut elapsed = s
+        .mine
+        .get(name)
+        .filter(|_| s.blocked(j, name))
+        .map_or(0, |h| h.until.saturating_sub(at));
     let mut on = vec![];
     let mut waiting = vec![];
     let order = |x: &Job| (!x.owner, x.queued, x.id.clone());
@@ -100,6 +104,7 @@ pub fn forecast(s: &State, pool: &Pool, j: &Job, name: &str) -> u64 {
                 .max(15000);
             on.push((left, o.threads, o));
         } else if o.machine.is_none()
+            && !s.blocked(o, name)
             && order(o) < order(j)
             && s.preferred(o).iter().any(|n| n == name)
         {
@@ -118,7 +123,7 @@ pub fn forecast(s: &State, pool: &Pool, j: &Job, name: &str) -> u64 {
             let busy = on.iter().any(|(_, _, o)| {
                 job.alone
                     || o.alone
-                    || job.cuda && o.cuda
+                    || (job.cuda && o.gpu || job.gpu && o.cuda)
                     || !job.here && !o.here && o.project == job.project && o.lane == job.lane
             });
             if on.is_empty()

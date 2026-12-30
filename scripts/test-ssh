@@ -10,6 +10,13 @@ lab=$(mktemp -d "$root/target/ssh.XXXXXXXX")
 trap 'rm -rf "$lab"' EXIT
 mkdir "$lab/bin" "$lab/coordinator" "$lab/remote" "$lab/work"
 command -v ssh > "$lab/client"
+daemon=$(command -v sshd || echo /usr/sbin/sshd)
+test -x "$daemon" || { echo "This optional test requires sshd" >&2; exit 1; }
+case $(uname -s) in
+    Linux) platform=linux ;;
+    Darwin) platform=macos ;;
+    *) exit 1 ;;
+esac
 for k in host user; do
   ssh-keygen -q -t ed25519 -N '' -f "$lab/$k"
 done
@@ -40,7 +47,7 @@ SCRIPT
 cat > "$lab/proxy" <<SCRIPT
 #!/bin/sh
 trap '' HUP
-/usr/sbin/sshd -i -e -f "$lab/server"
+"$daemon" -i -e -f "$lab/server"
 exit \$?
 SCRIPT
 chmod 700 "$lab/proxy"
@@ -69,11 +76,11 @@ cd "$lab/work"
 cat >> "$lab/state/machines.toml" <<CFG
 [machine.remote]
 ssh = "fixture"
-os = "linux"
+os = "$platform"
 threads = 2
 CFG
 echo seed > input
-"$bin" run test --on remote --why integration 'mkdir -p out && cat input > out/data && echo "$CFLEET_MACHINE" >> out/data'
+"$bin" run test --lid-ok --on remote --why integration 'mkdir -p out && cat input > out/data && echo "$CFLEET_MACHINE" >> out/data'
 printf 'seed\nremote\n' | cmp - out/test/data
 test -d "$lab/remote/.cache/cfleet/bin"
 test -z "$(ls -A "$lab/remote/.cache/cfleet/results")"

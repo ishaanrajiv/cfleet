@@ -33,6 +33,12 @@ pub struct Job {
     pub attempt: u32,
     pub reserved: Option<String>,
     pub why: Option<String>,
+    #[serde(default)]
+    pub allowed: Option<String>,
+    #[serde(default)]
+    pub grant: Option<String>,
+    #[serde(default)]
+    pub warm: Option<String>,
     pub fingerprint: String,
     #[serde(default)]
     pub family: String,
@@ -108,7 +114,20 @@ pub fn edit<T>(dir: &Path, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T>
         .create(true)
         .append(true)
         .open(dir.join("mutex"))?;
-    lock.lock()?;
+    let start = std::time::Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) => {
+                ensure!(
+                    !worker::cancelled() && start.elapsed() < Duration::from_secs(10),
+                    "could not acquire queue lock"
+                );
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
     let p = dir.join("state.json");
     let mut s: State = if p.try_exists()? {
         serde_json::from_reader(File::open(&p)?)?
@@ -118,6 +137,11 @@ pub fn edit<T>(dir: &Path, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T>
     let before = serde_json::to_vec(&s)?;
     let at = now();
     s.mine.retain(|_, h| h.until > at);
+    for job in &mut s.jobs {
+        if job.grant.as_ref().is_some_and(|n| !s.mine.contains_key(n)) {
+            job.grant = None
+        }
+    }
     s.avoid.retain(|_, map| {
         map.retain(|_, h| h.until > at);
         !map.is_empty()
@@ -152,20 +176,57 @@ pub fn edit<T>(dir: &Path, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T>
 pub struct Lease<'a> {
     pub dir: &'a Path,
     pub id: String,
-    _file: File,
+    permit: Option<File>,
 }
 impl<'a> Lease<'a> {
+    // A nested local run shares its parent's allocation. It can read
+    // cancellation state and record a result but must never release it.
+    pub fn parent(dir: &'a Path, pool: &Pool, job: &mut Job) -> Result<Option<Self>> {
+        if !job.eligible.contains(&pool.local) || env::var("CFLEET_ACTIVE").as_deref() != Ok("1") {
+            return Ok(None);
+        }
+        let Ok(key) = env::var("CFLEET_PARENT") else {
+            return Ok(None);
+        };
+        edit(dir, |state| {
+            let parent = state
+                .jobs
+                .iter()
+                .find(|p| {
+                    p.machine.as_ref() == Some(&pool.local)
+                        && format!("{}-{}", p.id, p.attempt) == key
+                })
+                .context("parent allocation expired")?;
+            ensure!(
+                !job.gpu || parent.gpu,
+                "nested GPU work needs a GPU allocation"
+            );
+            ensure!(
+                !job.alone || parent.alone,
+                "exclusive work needs an exclusive parent"
+            );
+            job.threads = job.want.min(parent.threads);
+            job.machine = parent.machine.clone();
+            job.attempt = 1;
+            job.started = Some(now());
+            Ok(Some(Self {
+                dir,
+                id: parent.id.clone(),
+                permit: None,
+            }))
+        })
+    }
+    pub fn nested(&self) -> bool {
+        self.permit.is_none()
+    }
     pub fn join(dir: &'a Path, job: Job) -> Result<Self> {
         ensure!(job.want > 0, "threads must be positive");
         let file = File::create_new(live(dir, &job.id))?;
         file.lock()?;
-        let lease = Self {
-            dir,
-            id: job.id.clone(),
-            _file: file,
-        };
-        edit(dir, |s| {
+        let id = job.id.clone();
+        let joined = edit(dir, |s| {
             let mut job = job;
+            s.authorize(&mut job)?;
             if job.estimates.is_empty() {
                 let log = read_log(dir)?;
                 job.estimates = job
@@ -176,8 +237,16 @@ impl<'a> Lease<'a> {
             }
             s.jobs.push(job);
             Ok(())
-        })?;
-        Ok(lease)
+        });
+        if let Err(e) = joined {
+            let _ = fs::remove_file(live(dir, &id));
+            return Err(e);
+        }
+        Ok(Self {
+            dir,
+            id,
+            permit: Some(file),
+        })
     }
     pub fn change<T>(&self, f: impl FnOnce(&mut State, usize) -> Result<T>) -> Result<T> {
         edit(self.dir, |s| {
@@ -204,6 +273,9 @@ impl<'a> Lease<'a> {
 }
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
+        if self.nested() {
+            return;
+        }
         let _ = edit(self.dir, |s| {
             s.jobs.retain(|j| j.id != self.id);
             Ok(())
@@ -212,6 +284,34 @@ impl Drop for Lease<'_> {
     }
 }
 impl State {
+    pub fn authorize(&self, job: &mut Job) -> Result<()> {
+        let Some(reason) = &job.allowed else {
+            return Ok(());
+        };
+        ensure!(
+            !reason.trim().is_empty(),
+            "--allowed needs the owner's words"
+        );
+        let mut held = job
+            .eligible
+            .iter()
+            .filter(|name| self.mine.contains_key(*name));
+        let Some(name) = held.next() else {
+            eprintln!("cfleet: --allowed changes nothing. No eligible machine is reserved.");
+            job.allowed = None;
+            return Ok(());
+        };
+        ensure!(
+            held.next().is_none(),
+            "multiple reserved machines. Use --on to select one"
+        );
+        job.grant = Some(name.clone());
+        eprintln!("cfleet: the owner allows this job on {name}");
+        Ok(())
+    }
+    pub fn blocked(&self, job: &Job, name: &str) -> bool {
+        self.mine.contains_key(name) && job.grant.as_deref() != Some(name)
+    }
     pub fn preferred(&self, j: &Job) -> Vec<String> {
         let at = now();
         let mut names: Vec<_> = j
@@ -221,21 +321,38 @@ impl State {
             .cloned()
             .collect();
         let avoided = |n: &String| {
-            self.avoid
-                .get(&j.project)
-                .is_some_and(|m| m.contains_key(n))
+            j.grant.as_ref() != Some(n)
+                && self
+                    .avoid
+                    .get(&j.project)
+                    .is_some_and(|m| m.contains_key(n))
         };
-        if names
-            .iter()
-            .any(|n| !avoided(n) && !self.mine.contains_key(n))
-        {
+        if names.iter().any(|n| !avoided(n) && !self.blocked(j, n)) {
             names.retain(|n| !avoided(n))
         }
         names.sort_by_key(|n| !self.free.as_ref().is_some_and(|(k, _)| k == n));
+        names.sort_by_key(|n| j.grant.as_ref() != Some(n));
+        if let Some(first) = names.first()
+            && j.warm.as_ref() == Some(first)
+            && j.attempt == 0
+            && at.saturating_sub(j.queued) < 90_000
+            && !self.blocked(j, first)
+            && self
+                .jobs
+                .iter()
+                .filter(|o| {
+                    o.machine.is_none() && o.queued < j.queued && o.eligible.contains(first)
+                })
+                .take(2)
+                .count()
+                < 2
+        {
+            names.truncate(1);
+        }
         names
     }
     pub fn room(&self, pool: &Pool, name: &str, j: &Job) -> Option<u32> {
-        if self.mine.contains_key(name) {
+        if self.blocked(j, name) {
             return None;
         }
         let m = pool.machine.get(name)?;
@@ -263,7 +380,7 @@ impl State {
             |a: &Job, b: &Job| !a.here && !b.here && a.project == b.project && a.lane == b.lane;
         if active
             .iter()
-            .any(|o| o.alone || j.alone || j.cuda && o.cuda || collision(j, o))
+            .any(|o| o.alone || j.alone || (j.cuda && o.gpu || j.gpu && o.cuda) || collision(j, o))
         {
             return None;
         }
@@ -310,6 +427,7 @@ impl State {
                 o.machine.is_none()
                     && !o.quick
                     && o.id != j.id
+                    && !self.blocked(o, name)
                     && (!o.owner, o.queued, &o.id) < (!j.owner, j.queued, &j.id)
                     && self.preferred(o).iter().any(|n| n == name)
             }) {
@@ -344,7 +462,16 @@ impl State {
                     }
                     return None;
                 }
-                if ahead.gpu && gpu >= m.gpu_slots {
+                if ahead.gpu
+                    && (gpu >= m.gpu_slots
+                        || ahead.cuda && gpu > 0
+                        || active.iter().any(|o| o.cuda))
+                {
+                    // An exclusive GPU waiter must not block unrelated CPU
+                    // work or be starved by a stream of newer GPU jobs.
+                    if ahead.cuda && j.gpu {
+                        return None;
+                    }
                     continue;
                 }
                 if fits(ahead)
@@ -411,9 +538,12 @@ fn outlook(j: &Job, log: &[Record], deadline: Option<u64>) -> Value {
     json!({"id":j.id,"project":j.project,"lane":j.lane,"who":j.who,"machine":j.machine,"ran_ms":ran,"usual_ms":estimate,"then":then})
 }
 pub fn control(home: &Path, pool: &Pool, action: Action, as_json: bool) -> Result<()> {
-    let data = edit(home, |s| {
+    let probe = matches!(&action, Action::Status { probe: true, .. });
+    let mut data = edit(home, |s| {
         Ok(match action {
-            Action::Status { machine, threads } => {
+            Action::Status {
+                machine, threads, ..
+            } => {
                 if let Some(m) = &machine {
                     pool.check(m)?
                 }
@@ -468,6 +598,13 @@ pub fn control(home: &Path, pool: &Pool, action: Action, as_json: bool) -> Resul
             Action::Mine(m) => {
                 if let Some(n) = &m.machine {
                     pool.check(n)?;
+                    // Permission is attached to this reservation, never to
+                    // a later reservation of the same machine.
+                    for j in &mut s.jobs {
+                        if j.grant.as_ref() == Some(n) {
+                            j.grant = None
+                        }
+                    }
                     if m.off {
                         s.mine.remove(n);
                     } else {
@@ -593,6 +730,14 @@ pub fn control(home: &Path, pool: &Pool, action: Action, as_json: bool) -> Resul
                 }
                 repeated.retain(|_, v| *v > 1);
                 let mut data = json!({"attempts":rows.len(),"run_ms":rows.iter().map(|r|r.run_ms).sum::<u64>(),"wait_ms":rows.iter().map(|r|r.job.started.unwrap_or(r.ended).saturating_sub(r.job.attempt_queued.max(r.job.queued))).sum::<u64>()});
+                let totals = report::aggregate(&rows);
+                data["by_project"] = totals["by_project"].clone();
+                if ends {
+                    data["outcomes"] = totals["outcomes"].clone()
+                }
+                if repeats {
+                    data["again"] = totals["again"].clone()
+                }
                 if jobs {
                     data["jobs"] = json!(rows)
                 }
@@ -602,7 +747,7 @@ pub fn control(home: &Path, pool: &Pool, action: Action, as_json: bool) -> Resul
                 if reasons {
                     data["reasons"] = json!(
                         rows.iter()
-                            .filter_map(|r| r.job.why.as_ref())
+                            .flat_map(|r| r.job.why.iter().chain(r.job.allowed.iter()))
                             .collect::<Vec<_>>()
                     )
                 }
@@ -617,6 +762,9 @@ pub fn control(home: &Path, pool: &Pool, action: Action, as_json: bool) -> Resul
             _ => unreachable!(),
         })
     })?;
+    if probe && let Some(rows) = data["machines"].as_array_mut() {
+        limits::probe(home, pool, rows);
+    }
     output(data, as_json);
     Ok(())
 }

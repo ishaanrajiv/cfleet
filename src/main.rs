@@ -16,11 +16,14 @@ mod capacity;
 mod classify;
 mod config;
 mod files;
+mod handoff;
 mod history;
 mod install;
 mod limits;
 mod queue;
+mod report;
 mod run;
+mod ticket;
 mod transfer;
 mod worker;
 use config::*;
@@ -62,6 +65,9 @@ enum Action {
     },
     /// Show queue positions and reservations
     Status {
+        /// Query all enabled workers for live CPU, memory and power readings
+        #[arg(long)]
+        probe: bool,
         machine: Option<String>,
         #[arg(long)]
         threads: bool,
@@ -102,12 +108,21 @@ enum Action {
         machine: Option<String>,
     },
     /// Show working-tree overrides for a lane
-    Lane { lane: String },
+    Lane {
+        lane: String,
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
     /// Create a snapshot in a new directory
     Stage {
         lane: String,
         dest: PathBuf,
-        #[arg(long)]
+        /// With an explicit project root in place of the lane, select the source
+        #[arg(value_parser=["all","own"])]
+        mode: Option<String>,
+        #[arg(requires = "mode")]
+        paths: Vec<String>,
+        #[arg(long, value_delimiter = ' ')]
         also: Vec<String>,
     },
     /// Retry unfinished result transfers
@@ -119,6 +134,12 @@ enum Action {
         #[arg(long)]
         prefix: Option<PathBuf>,
     },
+    #[command(hide = true, name = "__inspect")]
+    Inspect,
+    #[command(hide = true, name = "__ticket")]
+    Ticket,
+    #[command(hide = true, name = "__reserve")]
+    Reserve,
     #[command(hide = true, name = "__transfer")]
     Transfer {
         #[arg(last = true, required = true)]
@@ -137,6 +158,9 @@ enum Plan {
 }
 #[derive(Args)]
 struct Direct {
+    /// Owner's explicit permission for this job to use one reserved machine
+    #[arg(long)]
+    allowed: Option<String>,
     machine: String,
     #[arg(long, default_value = "manual")]
     repo: String,
@@ -169,6 +193,8 @@ struct Direct {
     #[arg(long)]
     pause_rule: Option<String>,
     #[arg(long)]
+    old_locks: Option<String>,
+    #[arg(long)]
     limit: Option<u64>,
     #[arg(long,default_value="auto",value_parser=["auto","normal"])]
     priority: String,
@@ -177,10 +203,27 @@ struct Direct {
 }
 #[derive(Args)]
 struct Here {
+    /// Owner's explicit permission for this job to use one reserved machine
+    #[arg(long)]
+    allowed: Option<String>,
     #[arg(short = 't', long, default_value_t = 6)]
     threads: u32,
     #[arg(short = 'w', long)]
     what: Option<String>,
+    #[arg(short = 'p', long)]
+    project: Option<String>,
+    #[arg(long, conflicts_with = "kind")]
+    no_gpu: bool,
+    #[arg(long,value_parser=["cpu","gpu"])]
+    kind: Option<String>,
+    #[arg(long)]
+    lid_ok: bool,
+    #[arg(long)]
+    when_away: bool,
+    #[arg(long,conflicts_with_all=["alone","when_away"])]
+    quick: bool,
+    #[arg(long,default_value="auto",value_parser=["auto","normal"])]
+    priority: String,
     #[arg(long, alias = "first")]
     owner: bool,
     #[arg(long)]
@@ -190,6 +233,9 @@ struct Here {
 }
 #[derive(Args)]
 struct Task {
+    /// Owner's explicit permission for this job to use one reserved machine
+    #[arg(long)]
+    allowed: Option<String>,
     #[arg(long,env="CFLEET_QUICK",value_parser=clap::builder::BoolishValueParser::new(),conflicts_with_all=["alone","away","when_away"])]
     quick: bool,
     #[arg(long, env = "CFLEET_AWAY",value_parser=clap::builder::BoolishValueParser::new(), requires = "alone")]
@@ -205,7 +251,7 @@ struct Task {
     lane: String,
     #[arg(short = 't', long, default_value_t = 6, env = "CFLEET_WANT")]
     threads: u32,
-    #[arg(long, requires = "why", env = "CFLEET_ON")]
+    #[arg(long, env = "CFLEET_ON")]
     on: Option<String>,
     #[arg(long, requires = "on", env = "CFLEET_WHY")]
     why: Option<String>,
@@ -223,7 +269,7 @@ struct Task {
     kind: Option<String>,
     #[arg(long)]
     env: Vec<String>,
-    #[arg(long, env = "CFLEET_ALSO")]
+    #[arg(long, value_delimiter = ' ', env = "CFLEET_ALSO")]
     also: Vec<String>,
     #[arg(long)]
     root: Option<PathBuf>,
@@ -268,7 +314,9 @@ fn output(data: Value, as_json: bool) {
     if as_json {
         println!("{data}")
     } else {
-        println!("{}", serde_json::to_string_pretty(&data).unwrap())
+        if !report::present(&data) {
+            println!("{}", serde_json::to_string_pretty(&data).unwrap())
+        }
     }
 }
 fn main() {
@@ -279,7 +327,42 @@ fn main() {
     std::process::exit(code);
 }
 fn entry() -> Result<i32> {
-    let Cli { action, json } = Cli::parse();
+    let mut args = env::args_os().collect::<Vec<_>>();
+    // Shorthands used by scripts that predate the explicit run/mac selector.
+    if args.get(1).is_some_and(|a| a == "where")
+        && args
+            .get(2)
+            .is_some_and(|a| a != "run" && a != "mac" && a != "--help" && a != "-h")
+    {
+        args.insert(2, "run".into());
+    }
+    let here_report = args.get(1).is_some_and(|a| a == "here")
+        && args.get(2).is_some_and(|a| a == "status" || a == "ledger");
+    if here_report {
+        args.remove(1);
+        let local = Pool::load(&home()?)?.local;
+        if args[1] == "ledger" {
+            args.push("--machine".into());
+        }
+        args.push(local.into());
+    }
+    if args.get(1).is_some_and(|a| a == "ledger")
+        && !args.iter().any(|a| a == "--machine")
+        && let Some(i) = args.iter().enumerate().skip(2).find_map(|(i, a)| {
+            let a = a.to_string_lossy();
+            (!a.starts_with('-') && a.parse::<f64>().is_err()).then_some(i)
+        })
+    {
+        args.insert(i, "--machine".into());
+    }
+    let Cli { mut action, json } = Cli::parse_from(&args);
+    if matches!(action, Action::Reserve) {
+        return handoff::serve();
+    }
+    if matches!(action, Action::Inspect) {
+        output(limits::inspect(), true);
+        return Ok(0);
+    }
     if let Action::Transfer { args } = action {
         return transfer::supervise(args);
     }
@@ -307,7 +390,44 @@ fn entry() -> Result<i32> {
         return init(&home, project);
     }
     let pool = Pool::load(&home)?;
+    if let Some(host) = &pool.coordinator
+        && !here_report
+        && matches!(
+            action,
+            Action::Status { .. } | Action::Ledger { .. } | Action::Mine(_) | Action::Free { .. }
+        )
+    {
+        ensure!(
+            env::var_os("CFLEET_FORWARDED").is_none(),
+            "coordinator forwarding loop"
+        );
+        let words = args
+            .iter()
+            .skip(1)
+            .map(|a| a.to_str().context("invalid argument"))
+            .collect::<Result<Vec<_>>>()?;
+        let quoted = shlex::try_join(words).context("quote forwarded arguments")?;
+        let status = files::ssh(host)
+            .arg(format!("CFLEET_FORWARDED=1 .local/bin/cfleet {quoted}"))
+            .status()?;
+        if status.code() != Some(255) {
+            return Ok(status.code().unwrap_or(1));
+        }
+        match &mut action {
+            Action::Status { machine, probe, .. } => {
+                *machine = Some(pool.local.clone());
+                *probe = false;
+            }
+            Action::Ledger { machine, .. } => *machine = Some(pool.local.clone()),
+            _ => {
+                eprintln!("cfleet: coordinator unavailable. Reservation state unconfirmed.");
+                return Ok(75);
+            }
+        }
+        eprintln!("cfleet: coordinator unavailable. Showing local records only.");
+    }
     match action {
+        Action::Ticket => return ticket::serve(&home, &pool),
         Action::Doctor => {
             for name in ["rsync", "git", "ssh"] {
                 ensure!(
@@ -334,8 +454,8 @@ fn entry() -> Result<i32> {
             let (Plan::Mac(t) | Plan::Run(t)) = kind;
             return run::task(&home, &pool, t, mac, true, json);
         }
-        Action::Lane { lane } => {
-            let (_, p) = Project::load(None)?;
+        Action::Lane { lane, root } => {
+            let (_, p) = Project::load(root.as_deref())?;
             if json {
                 output(json!({"lane":lane,"paths":p.lanes.get(&lane)}), true)
             } else {
@@ -349,9 +469,40 @@ fn entry() -> Result<i32> {
                 )
             }
         }
-        Action::Stage { lane, dest, also } => {
-            let (root, p) = Project::load(None)?;
-            files::snapshot(&root, &p, &lane, &also, &dest)?
+        Action::Stage {
+            lane,
+            dest,
+            also,
+            mode,
+            paths,
+        } => {
+            if let Some(mode) = mode {
+                let root = PathBuf::from(lane).canonicalize()?;
+                ensure!(root.is_dir(), "expected project folder");
+                let mut p = if root.join("cfleet.toml").try_exists()? {
+                    Project::load(Some(&root))?.1
+                } else {
+                    Project::default()
+                };
+                p.lanes.clear();
+                if mode == "own" {
+                    p.lanes.insert("stage".into(), paths);
+                } else {
+                    ensure!(paths.is_empty() && also.is_empty(), "paths require own");
+                }
+                ensure!(
+                    !home.canonicalize()?.starts_with(&root),
+                    "CFLEET_HOME must be outside the project"
+                );
+                files::snapshot(&root, &p, "stage", &also, &dest)?
+            } else {
+                let (root, p) = Project::load(None)?;
+                ensure!(
+                    !home.canonicalize()?.starts_with(&root),
+                    "CFLEET_HOME must be outside the project"
+                );
+                files::snapshot(&root, &p, &lane, &also, &dest)?
+            }
         }
         Action::Fetch { lane } => {
             let (root, p) = Project::load(None)?;

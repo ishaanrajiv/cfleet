@@ -1,0 +1,8 @@
+#!/bin/sh
+# Portable checks for a single Unix host. No inventory, SSH server or reference checkout required.
+set -eu
+cd "$(dirname "$0")/.."
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked -- --test-threads="${TEST_THREADS:-3}"

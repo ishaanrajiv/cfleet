@@ -1,35 +1,54 @@
-# V1 release checklist
+# V1 verification
 
-V1 is the daemonless Rust CLI for Linux and macOS. Keep the implementation private and isolated until the following gates have evidence. A passing local test does not authorize a cutover. Any rollout is a separate operation.
+V1 targets Linux and macOS with one-shot SSH workers. The host suite is the development gate. Native release qualification, public distribution and migration each require separate decisions.
 
-## Covered by isolated tests
+## Reproduce on one host
 
-- Local initialization, non-overwrite, here execution and thread allocation.
-- Queue priority, exclusive execution, abandoned waiters and local cancellation.
-- Capability filters, job classes, project pins, environment restrictions and reasoned overrides.
-- Project-scoped avoidance, clearing conflicting preferences, owner deadlines, early handoff, release and restart.
-- Git overlays, changed results, newer local outputs, fetch recovery, path checks and common credential filters.
-- Remote upload caching, offline fallback before execution and ordinary exits 250 and 255.
-- Linux OpenSSH round trip with ephemeral keys over pipes. The test exercises real SSH and rsync on one host. It does not establish multi-host parity.
+Run `scripts/test` from this repository. It needs stable Rust with rustfmt and Clippy, Git, tar, rsync 3 and a SHA-256 utility. Cargo can use cached crates with `CARGO_NET_OFFLINE=true`. No existing inventory or SSH account is read by the fixtures.
 
-## Required before migration
+The Linux x86-64 run on 2026-12-31 passed 6 unit tests and 57 CLI tests with no skips. A separate run of `scripts/test-ssh` passed using a local OpenSSH client, one-shot sshd, disposable keys and rsync. No connection to an external machine was made.
 
-- [ ] Run equivalent behavior tests against the reference implementation using fictional inventories and disposable queues. Compare scheduling decisions, exit codes, environment contracts, ledger data and machine-readable output. Resolve or document every difference.
-- [ ] Exercise Linux and macOS on both supported architectures with independent test accounts. Test the same builds that will ship, including mixed-platform bootstrap, toolchain paths and rollback.
-- [ ] Finish worker-local coordination and recovery. Test simultaneous submissions, coordinator death, transfer interruption, sleep, reconnect, partition, orphaned descendants, stuck transfers and stale reservations. Confirm deadlines during disconnect, release while waiting and no overlapping replacement attempts.
-- [ ] Validate CPU and GPU limits under contention, battery, lid, thermal and memory pressure, foreground activity, game pauses, idle thresholds and owner overrides. Linux affinity is currently a width limit. macOS currently has admission accounting only.
-- [ ] Cover low-level queue calls, quick inspection, priority and away modes, warm mirrors, cache seeding and shared assets. Verify multi-checkout and large-project staging performance, retention and pruning.
-- [ ] Finish status estimates, wait and transfer accounting, peak memory, owner reporting, agent instructions and compatibility tests for existing integrations. Make any installation of optional skills explicit.
-- [ ] Run full failure-injection and sustained workload tests. Record results, platform, revision and unresolved regressions here. Keep production inventories, job logs and machine names out of the repository.
+| Area | Host evidence |
+| --- | --- |
+| Commands and files | 40 saved Python reference cases replay as one integration test. Git overlays, deleted files, immutable input snapshots, result conflicts and transfer recovery have additional tests. |
+| Scheduling | Thread and slot budgets, CPU demand estimates, exclusive GPU use, owner priority, avoidance, pins, warm mirrors, legacy locks and 24 submissions in three batches. |
+| Ownership | Owner reservations, single-job permission, release, revocation, timed drains, a successful replacement and a destination that never acknowledges. Coordinated local work uses a second disposable inventory. |
+| Recovery | Client cancellation, dead waiters, process group termination, a broken connection during execution, interrupted transfers, replay of original inputs and separation of job exits from transport failures. |
+| Workers | The transport reports Linux and Darwin on x86-64 and Arm64. Each target uses a host executable as the worker artifact. Tests also refuse an unknown target, wrong OS and missing cross build. |
+| Resource policy | Synthetic system command output, restart reports, Linux procfs and stale activity files exercise the same parsers and decisions as real readings. A stand-in checks the systemd scope arguments. |
+| Local tooling | Initialization, diagnostic checks, reporting, opt-in probing, staged installation, version activation, rollback, removal and refusal to overwrite another launcher. |
 
-## Public release
+## Check the reference independently
 
-- [ ] Review dependency licenses, choose the project license and add its text. Publishing is disabled while this is pending.
-- [ ] Review security boundaries, configuration migration, private reporting, package names and command collisions. Scan the full candidate history and release artifacts for private data.
-- [ ] Verify reproducible installation, version selection, upgrade, rollback and removal. Publish checksums and test a clean install using the staged release artifacts.
-- [ ] Get explicit approval to change repository visibility and separate approval for any existing deployment changes.
+For maintainers with the Python checkout, run the following on Linux.
 
-## V2 scope
+```sh
+cargo build --locked
+scripts/compare /path/to/reference --fixture
+cmp tests/reference.json target/reference.json
+```
 
-- **Resident workers.** Keep SSH available. Evaluate an opt-in persistent worker with live capacity changes and reconnectable jobs. Benchmark against the V1 baseline before choosing the protocol.
-- **Native Windows.** Support native worker and coordinator processes without a Linux compatibility layer. Cover Windows process trees, file locking, quoting, ACLs, power signals, GPU activity, installation and service lifecycle. Running a Linux binary under WSL does not qualify as native support.
+The comparison copies selected scripts into disposable directories, supplies a fictional inventory and disables SSH and service management. It uses the current files from the specified checkout. The 40 cases matched revision `2a14de9` and the regenerated fixture matched byte for byte. Inspect the generated file before updating the saved cases.
+
+The cases compare exit codes, standard output, returned file contents and selected fields of machine-readable reports. They normalize machine names, changing times and job identifiers. For replay on macOS the native shell and OS capability follow the host. Neither an exact match for every JSON field nor identical terminal messages is implied.
+
+## Migration boundaries
+
+- The executable, state, inventory, project manifests, environment controls and skill use the new name. There is no automatic import, installation or change to existing queues.
+- Status uses coordinator data by default. Live readings require `--probe`. Reports use explicit units and command fingerprints. Consumers of older ledger or status formats need contract checks before rollout.
+- Linux uses thread affinity and supports an opt-in systemd scope. Owner coordination fails closed when a configured coordinator is unreachable. The default transfer mode excludes common credential names and refuses unsafe paths.
+- Externally visible side effects cannot be made exactly once across a network partition. Only replay safe work. Test longer interruptions, actual sleep and recovery, disk pressure, large repositories and sustained mixed workloads before deployment.
+- Host tests cannot validate a foreign executable, physical power transitions, GPU resets, native CPU enforcement, or OS-specific SSH and rsync installations. Qualify release binaries on each supported native target before declaring them ready.
+
+## Before publication
+
+- [ ] Complete independent review and address confirmed issues.
+- [ ] Choose a project license, audit dependency licenses, check package and command names, and add the license text.
+- [ ] Verify private vulnerability reporting, scan the candidate history and release artifacts, and review the example configuration.
+- [ ] Build matching coordinator and worker artifacts, verify checksums and test clean installation, upgrade and rollback.
+- [ ] Obtain explicit approval for visibility changes and separately for any deployment or migration.
+
+## V2
+
+- Evaluate opt-in resident workers with live resource updates and reconnectable jobs. Retain the V1 SSH path and benchmark both modes.
+- Add native Windows workers and coordinators. Cover process trees, locking, quoting, ACLs, power and GPU signals, packaging and service lifecycle. WSL remains a Linux target.

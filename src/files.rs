@@ -46,38 +46,58 @@ pub fn tree(dir: &Path) -> Result<Map<PathBuf, String>> {
     }
     Ok(map)
 }
+const PRIVATE_NAMES: &[&str] = &[
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    "credentials",
+    "id_rsa",
+    "id_ed25519",
+    "id_dsa",
+    "id_ecdsa",
+    "machines.toml",
+];
+const PRIVATE_EXTENSIONS: &[&str] = &[
+    ".key",
+    ".pem",
+    ".p8",
+    ".p12",
+    ".pfx",
+    ".mobileprovision",
+    ".provisionprofile",
+    ".keychain",
+    ".keychain-db",
+];
 fn secret(n: &str) -> bool {
     let s = n.to_ascii_lowercase();
     s == ".env"
         || s.starts_with(".env.")
-        || matches!(
-            s.as_str(),
-            ".netrc"
-                | ".npmrc"
-                | ".pypirc"
-                | ".ssh"
-                | ".aws"
-                | ".gnupg"
-                | "credentials"
-                | "id_rsa"
-                | "id_ed25519"
-                | "id_dsa"
-                | "id_ecdsa"
-                | "machines.toml"
-        )
-        || [
-            ".key",
-            ".pem",
-            ".p8",
-            ".p12",
-            ".pfx",
-            ".mobileprovision",
-            ".provisionprofile",
-            ".keychain",
-            ".keychain-db",
-        ]
-        .iter()
-        .any(|ext| s.ends_with(ext))
+        || PRIVATE_NAMES.contains(&s.as_str())
+        || PRIVATE_EXTENSIONS.iter().any(|ext| s.ends_with(ext))
+}
+// rsync patterns are case-sensitive even when the sender's filesystem isn't.
+fn exclude_private(c: &mut Command) {
+    let insensitive = |s: &str| {
+        s.chars()
+            .map(|ch| {
+                if ch.is_ascii_lowercase() {
+                    format!("[{ch}{}]", ch.to_ascii_uppercase())
+                } else {
+                    ch.to_string()
+                }
+            })
+            .collect::<String>()
+    };
+    c.arg("--exclude=.*");
+    for name in PRIVATE_NAMES {
+        c.arg(format!("--exclude={}", insensitive(name)));
+    }
+    for ext in PRIVATE_EXTENSIONS {
+        c.arg(format!("--exclude=*{}", insensitive(ext)));
+    }
 }
 fn allowed(e: &walkdir::DirEntry, p: &Project, base: &Path) -> bool {
     if e.depth() == 0 {
@@ -150,6 +170,8 @@ pub fn snapshot(root: &Path, p: &Project, lane: &str, also: &[String], dest: &Pa
     ensure!(!dest.try_exists()?, "destination must be new");
     let tmp = tempfile::tempdir_in(&parent)?;
     if let Some(paths) = p.lanes.get(lane) {
+        // A declared empty lane always means HEAD, even with --also.
+        let also = if paths.is_empty() { &[] } else { also };
         let own: Vec<_> = paths.iter().chain(also).cloned().collect();
         for path in &own {
             ensure!(
@@ -501,21 +523,12 @@ pub fn assets(home: &Path, p: &Project, m: &Machine, receive: bool) -> Result<()
         let here = format!("{}/", local.display());
         let there = format!("{host}:{relative}/");
         let mut c = Command::new("rsync");
-        c.args([
-            "-rt",
-            "--timeout=45",
-            "--ignore-existing",
-            "--exclude=.*",
-            "--exclude=*.key",
-            "--exclude=*.pem",
-            "--exclude=*.p12",
-            "-e",
-            SSH,
-        ]);
+        c.args(["-rt", "--timeout=45", "--ignore-existing", "-e", SSH]);
+        exclude_private(&mut c);
         if receive {
             c.arg(there).arg(here);
         } else {
-            c.arg(format!("--rsync-path=mkdir -p {relative} && rsync"))
+            c.arg(format!("--rsync-path=mkdir -p ./{relative} && rsync"))
                 .arg(here)
                 .arg(there);
         }

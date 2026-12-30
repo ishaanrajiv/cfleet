@@ -21,6 +21,12 @@ pub fn signals() {
         }
     }
 }
+pub fn cancel_code() -> i32 {
+    match SIGNAL.load(Ordering::Relaxed) {
+        0 => 130,
+        signal => 128 + signal,
+    }
+}
 pub fn cancelled() -> bool {
     SIGNAL.load(Ordering::Relaxed) != 0
 }
@@ -68,13 +74,23 @@ impl End {
 #[derive(Serialize, Deserialize, Default)]
 pub struct Pulse {
     pub stop: bool,
+    pub free: bool,
+    pub rank: u32,
     pub remaining_ms: Option<u64>,
+}
+// Shell selection belongs to the executing host. Direct calls already
+// supply an argv and must never be re-parsed as shell code.
+fn shell(os: &str) -> &'static str {
+    match os {
+        "macos" => "/bin/zsh",
+        _ => "/bin/bash",
+    }
 }
 pub fn execute(
     req: &Request,
     dir: &Path,
     here: bool,
-    mut poll: impl FnMut() -> Result<bool>,
+    mut poll: impl FnMut() -> Result<Pulse>,
 ) -> Result<End> {
     use limits::Decision;
     let mut monitor = limits::Monitor::new(&req.policy);
@@ -86,12 +102,36 @@ pub fn execute(
         Decision::Stop => return Ok(End::new(251, "graphics unavailable")),
         Decision::Run => (),
     }
-    let mut cmd = Command::new(req.argv.first().context("missing command")?);
-    cmd.args(&req.argv[1..]).current_dir(dir).process_group(0);
+    let first = req.argv.first().context("missing command")?;
+    let mut cmd = if req.direct.is_some() {
+        let mut cmd = Command::new(first);
+        cmd.args(&req.argv[1..]);
+        cmd
+    } else {
+        ensure!(req.argv.len() == 1, "expected a single shell command");
+        let mut cmd = Command::new(shell(env::consts::OS));
+        cmd.args(["-c", first]);
+        cmd
+    };
+    if req.policy.limits.systemd_scope && !req.policy.nested {
+        // A scope keeps the caller's I/O and process group while limiting
+        // aggregate CPU use across children that reset their affinity.
+        let mut scope = Command::new("systemd-run");
+        scope
+            .args(["--user", "--scope", "--quiet", "--collect", "-p"])
+            .arg(format!("CPUQuota={}%", u64::from(req.threads) * 100))
+            .arg("--")
+            .arg(cmd.get_program())
+            .args(cmd.get_args());
+        cmd = scope;
+    }
+    cmd.current_dir(dir).process_group(0);
     if here {
         // The supervisor uses stdin for heartbeats. FD 3 carries the caller's stdin.
         use std::os::fd::FromRawFd;
-        cmd.stdin(unsafe { fs::File::from_raw_fd(3) });
+        let input = unsafe { libc::fcntl(3, libc::F_DUPFD_CLOEXEC, 4) };
+        ensure!(input >= 0, "missing caller input");
+        cmd.stdin(unsafe { fs::File::from_raw_fd(input) });
     } else {
         cmd.stdin(Stdio::null());
     }
@@ -103,6 +143,17 @@ pub fn execute(
         };
         cmd.env(k, value);
     }
+    if !here && !req.env.contains_key("PATH") {
+        let mut paths =
+            env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect::<Vec<_>>();
+        if let Some(home) = env::var_os("HOME") {
+            paths.push(PathBuf::from(home).join(".local/bin"))
+        }
+        if cfg!(target_os = "macos") {
+            paths.push(PathBuf::from("/opt/homebrew/bin"))
+        }
+        cmd.env("PATH", env::join_paths(paths)?);
+    }
     cmd.env("CFLEET_MACHINE", &req.machine)
         .env("CFLEET_THREADS", req.threads.to_string())
         .env("FLEET_MACHINE", &req.machine)
@@ -110,6 +161,16 @@ pub fn execute(
         .env("CFLEET_ACTIVE", "1")
         .env_remove("CFLEET_ON")
         .env_remove("CFLEET_WHY");
+    let (parent, mirrors) = if req.policy.nested {
+        (
+            env::var("CFLEET_PARENT")?,
+            env::var("CFLEET_MIRRORS").unwrap_or_default(),
+        )
+    } else {
+        (req.key.clone(), String::new())
+    };
+    cmd.env("CFLEET_PARENT", parent)
+        .env("CFLEET_MIRRORS", format!("{mirrors}:{}", req.mirror));
     if !req.policy.normal && (req.policy.present(&monitor.reading) || here) {
         // Only lower the priority of this child.
         unsafe {
@@ -151,7 +212,7 @@ pub fn execute(
             }
         }
     }
-    if poll()? || cancelled() {
+    if poll()?.stop || cancelled() {
         return Ok(End::new(250, "stopped"));
     }
     let mut child = match cmd.spawn() {
@@ -176,9 +237,15 @@ pub fn execute(
             );
         }
         let check = poll();
+        if let Ok(p) = &check {
+            monitor.refresh(p.free, p.rank)
+        }
         let timeout = limit.is_some_and(|n| began.elapsed() >= n);
         let state = monitor.update(true);
-        if cancelled() || timeout || !matches!(check, Ok(false)) || matches!(state, Decision::Stop)
+        if cancelled()
+            || timeout
+            || !matches!(&check,Ok(p) if !p.stop)
+            || matches!(state, Decision::Stop)
         {
             // Keep the group leader unreaped through both signals to prevent PID reuse.
             unsafe {
@@ -194,7 +261,7 @@ pub fn execute(
             break if timeout {
                 End::new(124, "timeout")
             } else if cancelled() {
-                End::new(130, "cancelled")
+                End::new(cancel_code(), "cancelled")
             } else {
                 End::new(250, "stopped")
             };
@@ -250,7 +317,7 @@ fn output_versions(out: &Path) -> Result<Map<PathBuf, String>> {
     }
     Ok(files)
 }
-fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<bool>) -> Result<End> {
+fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<Pulse>) -> Result<End> {
     valid(&req.mirror)?;
     valid(&req.key)?;
     let result = base.join("results").join(&req.key);
@@ -259,9 +326,20 @@ fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<bool>) 
         save(&result.join("end.json"), &end)?;
         Ok(end)
     };
-    let Some(_permit) = capacity::Permit::acquire(base, req)? else {
-        let _ = fs::remove_dir_all(base.join("incoming").join(&req.key));
-        return finish(End::new(250, "held"));
+    let shared_base = if req.policy.worker_account && req.here {
+        Some(PathBuf::from(env::var_os("HOME").context("missing home")?).join(".cache/cfleet"))
+    } else {
+        None
+    };
+    let _permit = if req.policy.nested {
+        None
+    } else {
+        let Some(permit) = capacity::Permit::acquire(shared_base.as_deref().unwrap_or(base), req)?
+        else {
+            let _ = fs::remove_dir_all(base.join("incoming").join(&req.key));
+            return finish(End::new(250, "held"));
+        };
+        Some(permit)
     };
     let mirrors = base.join("mirrors");
     mkdir(&mirrors)?;
@@ -278,7 +356,7 @@ fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<bool>) 
             match lock.try_lock() {
                 Ok(()) => break,
                 Err(fs::TryLockError::WouldBlock) => {
-                    if poll()? || cancelled() {
+                    if poll()?.stop || cancelled() {
                         return finish(End::new(250, "stopped"));
                     }
                     thread::sleep(Duration::from_millis(80))
@@ -347,6 +425,10 @@ pub fn serve(local: bool) -> Result<i32> {
     };
     let mut input = BufReader::new(std::io::stdin()).lines();
     let req: Request = serde_json::from_str(&input.next().context("no job")??)?;
+    ensure!(
+        local || (!req.policy.nested && !req.here),
+        "invalid remote request"
+    );
     let first: Pulse = serde_json::from_str(&input.next().context("no initial heartbeat")??)?;
     let (tx, rx) = mpsc::channel();
     tx.send((Instant::now(), first))?;
@@ -364,23 +446,35 @@ pub fn serve(local: bool) -> Result<i32> {
         }
     });
     let mut last = Instant::now();
-    let mut deadline = None;
+    let mut latest = Pulse::default();
     let end = mirrored(&base, &req, || {
         loop {
             match rx.try_recv() {
                 Ok((received, p)) => {
                     last = received;
-                    if p.stop {
-                        return Ok(true);
+                    latest = p;
+                    if latest.stop {
+                        break;
                     }
-                    deadline = p.remaining_ms.map(|n| last + Duration::from_millis(n));
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => return Ok(true),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    latest.stop = true;
+                    break;
+                }
             }
         }
-        Ok(last.elapsed() > Duration::from_secs(20)
-            || deadline.is_some_and(|d| Instant::now() >= d))
+        let elapsed = last.elapsed();
+        Ok(Pulse {
+            stop: latest.stop
+                || elapsed > Duration::from_secs(20)
+                || latest
+                    .remaining_ms
+                    .is_some_and(|d| elapsed >= Duration::from_millis(d)),
+            rank: latest.rank,
+            free: latest.free,
+            remaining_ms: None,
+        })
     })?;
     // 255 on the wire means an SSH error. The JSON receipt always reports
     // the original exit status, including a command that returned 255.
@@ -389,8 +483,19 @@ pub fn serve(local: bool) -> Result<i32> {
 
 // Only the SSH transport exists in V1. The same binary serves one job and
 // exits. A foreign target requires a matching build in the coordinator cache.
+#[derive(Debug)]
+pub struct Offline;
+impl std::fmt::Display for Offline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("worker offline")
+    }
+}
+impl std::error::Error for Offline {}
 pub fn prepare(home: &Path, host: &str, mirror: &str, expected_os: &str) -> Result<String> {
     let platform = files::ssh(host).arg("uname -sm").output()?;
+    if platform.status.code() == Some(255) {
+        return Err(Offline.into());
+    }
     ensure!(platform.status.success(), "cannot probe {host}");
     let out = String::from_utf8(platform.stdout)?;
     let (os, arch) = match out.trim() {
@@ -504,4 +609,13 @@ pub fn remote(
         return Err(e);
     }
     Ok(status.code().unwrap_or(255))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn native_worker_shells() {
+        assert_eq!(super::shell("macos"), "/bin/zsh");
+        assert_eq!(super::shell("linux"), "/bin/bash");
+    }
 }
