@@ -106,14 +106,21 @@ fn allowed(e: &walkdir::DirEntry, p: &Project, base: &Path) -> bool {
     let Some(n) = e.file_name().to_str() else {
         return false;
     };
-    !matches!(
-        n,
-        ".git" | ".build" | "build" | "out" | "target" | "__pycache__" | ".swiftpm" | ".cfleet"
-    ) && !secret(n)
-        && !p
-            .skip
-            .iter()
-            .any(|s| e.path().strip_prefix(base).unwrap().starts_with(s))
+    let rel = e.path().strip_prefix(base).unwrap();
+    if n == ".git"
+        || (e.file_type().is_dir()
+            && matches!(
+                n,
+                ".build" | "build" | "out" | "target" | "__pycache__" | ".swiftpm" | ".cfleet"
+            ))
+    {
+        return false;
+    }
+    if secret(n) {
+        eprintln!("cfleet: excluded private path {:?}", rel);
+        return false;
+    }
+    !p.skip.iter().any(|s| rel.starts_with(s))
 }
 fn copy_tree(from: &Path, to: &Path, p: &Project, paths: Option<&[String]>) -> Result<()> {
     for item in WalkDir::new(from)
@@ -183,18 +190,31 @@ pub fn snapshot(root: &Path, p: &Project, lane: &str, also: &[String], dest: &Pa
             );
         }
         let git = tempfile::tempdir_in(&parent)?;
-        let mut archive = Command::new("git")
-            .current_dir(root)
-            .args(["archive", "HEAD"])
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let tar = Command::new("tar")
-            .args(["-xf", "-"])
-            .current_dir(git.path())
-            .stdin(archive.stdout.take().unwrap())
-            .status();
+        // A private index includes paths marked export-ignore without
+        // reading or replacing the user's index. Restrict it to the project.
+        let index = tempfile::tempdir_in(&parent)?;
+        let run_git = || {
+            let mut c = Command::new("git");
+            c.current_dir(root)
+                .env("GIT_INDEX_FILE", index.path().join("index"));
+            c
+        };
+        let prefix = run_git().args(["rev-parse", "--show-prefix"]).output()?;
+        ensure!(prefix.status.success(), "cannot locate project in Git");
+        let tree = format!(
+            "HEAD:{}",
+            String::from_utf8(prefix.stdout)?.trim_end_matches(['/', '\n'])
+        );
         ensure!(
-            archive.wait()?.success() && tar?.success(),
+            run_git().arg("read-tree").arg(tree).status()?.success(),
+            "cannot read HEAD"
+        );
+        ensure!(
+            run_git()
+                .args(["checkout-index", "--all", "--ignore-skip-worktree-bits"])
+                .arg(format!("--prefix={}/", git.path().display()))
+                .status()?
+                .success(),
             "cannot extract HEAD"
         );
         let mut base = Project {
@@ -209,7 +229,7 @@ pub fn snapshot(root: &Path, p: &Project, lane: &str, also: &[String], dest: &Pa
                 ensure!(!tmp.path().join(a).is_symlink(), "linked lane ancestor")
             }
         }
-        copy_tree(root, tmp.path(), p, Some(&own))?;
+        copy_tree(root, tmp.path(), &Project::default(), Some(&own))?;
     } else {
         copy_tree(root, tmp.path(), p, None)?
     }
@@ -230,7 +250,9 @@ pub const SSH: &str =
     "ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=3";
 pub fn ssh(host: &str) -> Command {
     let mut c = Command::new("ssh");
-    c.args(SSH.split_whitespace().skip(1)).arg(host);
+    c.stdin(Stdio::null())
+        .args(SSH.split_whitespace().skip(1))
+        .arg(host);
     c
 }
 pub fn sync(from: &str, to: &str, mirror: Option<&str>) -> Result<u64> {
@@ -310,7 +332,17 @@ impl Receipt {
             let dest = root.join("out").join(&self.lane);
             ensure!(!dest.is_symlink(), "refusing symlinked output directory");
             mkdir(&dest)?;
+            let managed = home
+                .join("returned")
+                .join(hash(dest.as_os_str().as_encoded_bytes()));
+            mkdir(&managed)?;
+            let lock = fs::File::options()
+                .append(true)
+                .create(true)
+                .open(managed.join("mutex"))?;
+            lock.lock()?;
             for rel in tree(&out)?.keys() {
+                let marker = managed.join(hash(rel.as_os_str().as_encoded_bytes()));
                 let file = dest.join(rel);
                 for parent in rel.ancestors() {
                     ensure!(!dest.join(parent).is_symlink(), "linked result destination")
@@ -325,6 +357,7 @@ impl Receipt {
                         .as_millis()
                         > self.started as u128
                     && digest(&file)? != digest(&src)?
+                    && fs::read_to_string(&marker).ok().as_ref() != Some(&digest(&file)?)
                 {
                     bail!(
                         "newer local output {}; move it aside before fetching",
@@ -334,7 +367,9 @@ impl Receipt {
                 mkdir(file.parent().unwrap())?;
                 let tmp = tempfile::NamedTempFile::new_in(file.parent().unwrap())?;
                 fs::copy(src, tmp.path())?;
+                let version = digest(tmp.path())?;
                 tmp.persist(file)?;
+                fs::write(marker, version)?;
             }
         }
         fs::remove_file(self.path(home))?;

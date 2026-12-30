@@ -1,6 +1,7 @@
 use crate::*;
 use worker::{End, Pulse, Request};
 fn wait(lease: &Lease, pool: &Pool) -> Result<Option<Job>> {
+    let mut backoff = 70u64;
     let mut report = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         if worker::cancelled() {
@@ -33,7 +34,8 @@ fn wait(lease: &Lease, pool: &Pool) -> Result<Option<Job>> {
             eprintln!("cfleet: waiting for {reasons}");
             report = std::time::Instant::now() + Duration::from_secs(60);
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(backoff));
+        backoff = (backoff + 20).min(350);
     }
 }
 fn pulse(
@@ -44,13 +46,14 @@ fn pulse(
     job: &Job,
     handoff: &mut handoff::Handoff,
 ) -> Result<Pulse> {
-    let (mut pulse, choice) = lease.change(|s, i| {
+    let (mut pulse, choice) = lease.observe(|s, i| {
         let j = &s.jobs[i];
         let name = j.machine.as_ref().unwrap();
         let deadline = s
             .mine
             .get(name)
             .and_then(|h| h.deadline)
+            .filter(|_| !j.quick)
             .filter(|d| j.grant.as_ref() != Some(name) || *d > j.queued);
         let remaining = deadline.map(|d| d.saturating_sub(now()));
         let ran = now().saturating_sub(j.started.unwrap());
@@ -64,6 +67,22 @@ fn pulse(
                     && (o.started, &o.id) < (j.started, &j.id)
             })
             .count() as u32;
+        if ran >= 600_000 && !handoff.warned {
+            handoff.warned = true;
+            eprintln!(
+                "cfleet: {}/{} has run for ten minutes on {name}",
+                j.project, j.lane
+            );
+            if let Some((other, _)) = s.choose(pool, j)
+                && let Some(faster) = j.estimates.get(&other).and_then(|e| e.usual_ms)
+                && faster < estimate.unwrap_or(ran)
+            {
+                eprintln!(
+                    "cfleet: {other} has room and typically finishes this work in {}s",
+                    faster.div_ceil(1000)
+                );
+            }
+        }
         let choice = if let (Some(left), Some(expected)) = (remaining, estimate)
             && !j.here
             && left > 0
@@ -78,6 +97,7 @@ fn pulse(
                 free,
                 rank,
                 stop: remaining == Some(0),
+                disconnected: false,
                 remaining_ms: remaining,
             },
             choice,
@@ -280,15 +300,16 @@ fn direct_job(
         let name = job.machine.as_ref().unwrap();
         let machine = &pool.machine[name];
         let key = format!("{}-{}", job.id, job.attempt);
-        let mirror = if job.here {
-            key.clone()
-        } else {
-            files::hash(path.as_os_str().as_encoded_bytes())
-        };
+        let mirror = key.clone();
         let host = machine.ssh.as_deref();
-        let bin = host
+        let bin = match host
             .map(|h| worker::prepare(home, h, &mirror, &machine.os))
-            .transpose()?;
+            .transpose()
+        {
+            Err(e) if e.is::<worker::Offline>() => return Ok(75),
+            other => other?,
+        };
+        policy.project = job.project.clone();
         policy.limits = machine.limits.clone();
         policy.free = lease.change(|s, _| Ok(s.free.as_ref().is_some_and(|(k, _)| k == name)))?;
         if let Some(session) = &mut ticket {
@@ -349,7 +370,9 @@ fn direct_job(
         {
             eprintln!("cfleet: coordinator receipt unavailable ({e:#})")
         }
-        lease.record(direct_record(job.clone(), &end))?;
+        if end.how != "held" {
+            lease.record(direct_record(job.clone(), &end))?;
+        }
         if worker::cancelled() {
             return Ok(worker::cancel_code());
         }
@@ -361,7 +384,8 @@ fn direct_job(
             j.machine = None;
             j.started = None;
             j.attempt_queued = now();
-            j.retry_after.insert(name.clone(), now() + 1000);
+            j.retry_after
+                .insert(name.clone(), now() + 1000 * (1u64 << j.attempt.min(6)));
             Ok(())
         })?;
     }
@@ -381,6 +405,7 @@ struct Work<'a> {
 impl Work<'_> {
     fn stopped_before_start(&self, j: &Job, lease: &Lease, send_ms: u64) -> Result<End> {
         let end = End::new(250, "stopped");
+
         lease.record(Record {
             job: j.clone(),
             ended: now(),
@@ -397,15 +422,24 @@ impl Work<'_> {
         })?;
         Ok(end)
     }
-    fn send(&self, host: Option<&str>, os: &str, key: &str) -> Result<(Option<String>, u64)> {
+    fn send(
+        &self,
+        host: Option<&str>,
+        os: &str,
+        req: &Request,
+    ) -> Result<(Option<String>, u64, Option<End>)> {
+        let key = &req.key;
         if self.task.quick {
             return host
                 .map(|h| worker::prepare(self.home, h, &self.mirror, os))
                 .transpose()
-                .map(|bin| (bin, 0));
+                .map(|bin| (bin, 0, None));
         }
         let (bin, dest) = if let Some(host) = host {
             let bin = worker::prepare(self.home, host, &self.mirror, os)?;
+            if let Some(end) = handoff::available(host, &bin, req)? {
+                return Ok((Some(bin), 0, Some(end)));
+            }
             (Some(bin), format!("{host}:.cache/cfleet/incoming/{key}/"))
         } else {
             let dir = self.home.join("incoming").join(key);
@@ -418,7 +452,7 @@ impl Work<'_> {
             &dest,
             Some(&self.mirror),
         )?;
-        Ok((bin, sent))
+        Ok((bin, sent, None))
     }
     fn attempt(&self, lease: &Lease, j: &Job, log: &[Record]) -> Result<End> {
         let name = j.machine.as_ref().unwrap();
@@ -426,7 +460,57 @@ impl Work<'_> {
         let start = now();
         let key = format!("{}-{}", j.id, j.attempt);
         let machine = &self.pool.machine[name];
-        let uploaded = self.send(host, &machine.os, &key);
+        let (free, rank) = lease.observe(|s, i| {
+            Ok((
+                s.free.as_ref().is_some_and(|(k, _)| k == name),
+                s.jobs[..i]
+                    .iter()
+                    .filter(|o| o.machine.as_ref() == Some(name) && !o.quick)
+                    .count() as u32,
+            ))
+        })?;
+        let t = self.task;
+        let req = Request {
+            key: key.clone(),
+            prefix: self.prefix.clone(),
+            direct: None,
+            here: false,
+            seed: self.project.seed.clone(),
+            demand: capacity::Demand::new(machine, j, name),
+            policy: limits::Policy {
+                project: j.project.clone(),
+                nested: lease.nested(),
+                worker_account: false,
+                quick: t.quick,
+                away: t.away,
+                when_away: t.when_away,
+                lid_ok: t.lid_ok,
+                normal: t.priority == "normal",
+                limits: machine.limits.clone(),
+                free,
+                rank,
+                gpu: j.gpu,
+                wait_ms: now().saturating_sub(j.queued),
+                playing: self.project.playing.clone(),
+                old_locks: self.project.old_locks.clone(),
+                limit: if t.quick {
+                    Some(t.limit.unwrap_or(20).min(20))
+                } else {
+                    t.limit
+                },
+            },
+            machine: name.clone(),
+            mirror: self.mirror.clone(),
+            threads: j.threads,
+            env: self.env.clone(),
+            all: self.task.fetch.is_some(),
+            argv: vec![
+                self.task
+                    .command
+                    .replace("{threads}", &j.threads.to_string()),
+            ],
+        };
+        let uploaded = self.send(host, &machine.os, &req);
         let sent_bytes = uploaded.as_ref().map_or(0, |v| v.1);
         let sent = now();
         let mut ran = 0;
@@ -440,56 +524,8 @@ impl Work<'_> {
                     End::new(253, "not sent")
                 }
             }
-            Ok((bin, _)) => {
-                let (free, rank) = lease.change(|s, i| {
-                    Ok((
-                        s.free.as_ref().is_some_and(|(k, _)| k == name),
-                        s.jobs[..i]
-                            .iter()
-                            .filter(|o| o.machine.as_ref() == Some(name) && !o.quick)
-                            .count() as u32,
-                    ))
-                })?;
-                let t = self.task;
-                let req = Request {
-                    key: key.clone(),
-                    prefix: self.prefix.clone(),
-                    direct: None,
-                    here: false,
-                    seed: self.project.seed.clone(),
-                    demand: capacity::Demand::new(machine, j, name),
-                    policy: limits::Policy {
-                        nested: lease.nested(),
-                        worker_account: false,
-                        quick: t.quick,
-                        away: t.away,
-                        when_away: t.when_away,
-                        lid_ok: t.lid_ok,
-                        normal: t.priority == "normal",
-                        limits: machine.limits.clone(),
-                        free,
-                        rank,
-                        gpu: j.gpu,
-                        wait_ms: now().saturating_sub(j.queued),
-                        playing: self.project.playing.clone(),
-                        old_locks: self.project.old_locks.clone(),
-                        limit: if t.quick {
-                            Some(t.limit.unwrap_or(20).min(20))
-                        } else {
-                            t.limit
-                        },
-                    },
-                    machine: name.clone(),
-                    mirror: self.mirror.clone(),
-                    threads: j.threads,
-                    env: self.env.clone(),
-                    all: self.task.fetch.is_some(),
-                    argv: vec![
-                        self.task
-                            .command
-                            .replace("{threads}", &j.threads.to_string()),
-                    ],
-                };
+            Ok((_, _, Some(end))) => end,
+            Ok((bin, _, None)) => {
                 if j.gpu
                     && !j.quick
                     && let Err(e) = files::assets(self.home, &self.project, machine, false)
@@ -557,13 +593,10 @@ impl Work<'_> {
                             ..marker
                         };
                     }
-                    if code == 255 && machine.leaves {
+                    if code == 255 {
                         End::new(255, "lost")
                     } else {
-                        End::new(
-                            if code == 0 || code == 255 { 252 } else { code },
-                            "not fetched",
-                        )
+                        End::new(if code == 0 { 252 } else { code }, "not fetched")
                     }
                 });
                 if end.how == "lost" {
@@ -581,6 +614,9 @@ impl Work<'_> {
                 end
             }
         };
+        if end.how == "held" {
+            return Ok(end);
+        }
         lease.record(Record {
             job: j.clone(),
             ended: now(),
@@ -601,12 +637,16 @@ impl Work<'_> {
 pub fn task(
     home: &Path,
     pool: &Pool,
-    t: Task,
+    mut t: Task,
     mac: bool,
     plan: bool,
     as_json: bool,
 ) -> Result<i32> {
     worker::signals();
+    for word in &t.words {
+        t.command.push(' ');
+        t.command.push_str(word);
+    }
     let (root, mut project) = Project::load(t.root.as_deref())?;
 
     ensure!(t.threads > 0, "threads must be positive");
@@ -740,6 +780,14 @@ pub fn task(
         if worker::cancelled() {
             return Ok(worker::cancel_code());
         }
+        if matches!(end.how.as_str(), "lost" | "disconnected") {
+            let machine = job.machine.as_ref().unwrap();
+            if !pool.machine[machine].leaves {
+                eprintln!("cfleet: connection to {machine} lost. Job will not be replayed.");
+                return Ok(255);
+            }
+            eprintln!("cfleet: connection to {machine} lost. Retrying this restartable job.");
+        }
         if end.how == "lost" {
             // With no completion acknowledgement the old worker can still
             // be alive. Wait beyond its heartbeat timeout before re-admitting.
@@ -773,20 +821,21 @@ pub fn task(
                     return Ok(253);
                 }
             }
-            "stopped" | "held" | "lost" => (),
+            "stopped" | "held" | "lost" | "disconnected" => (),
             "graphics unavailable" if job.eligible.len() > 1 => (),
             _ => return Ok(end.code),
         }
         lease.change(|s, i| {
             let j = &mut s.jobs[i];
             let old = j.machine.take().unwrap();
-            if end.how == "stopped" || end.how == "lost" {
+            if matches!(end.how.as_str(), "stopped" | "lost" | "disconnected") {
                 j.grant = None;
                 j.allowed = None;
             }
             if end.how == "held" || end.how == "graphics unavailable" {
-                j.retry_after.insert(old, now() + 1500);
-            } else if end.how == "lost" {
+                j.retry_after
+                    .insert(old, now() + 1000 * (1u64 << j.attempt.min(6)));
+            } else if matches!(end.how.as_str(), "lost" | "disconnected") {
                 j.retry_after.insert(old, now() + 60_000);
             } else if end.how == "offline" {
                 j.retry_after.insert(old, now() + 15_000);

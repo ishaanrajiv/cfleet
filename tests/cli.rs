@@ -35,15 +35,19 @@ impl Lab {
 set -eu
 if [ "$1" = -V ]; then exit 0; fi
 while [ "$1" = -o ]; do shift 2; done
-test "$1" = fixture || exit 97
+case "$1" in
+    fixture) export HOME="$LAB/remote";;
+    second) export HOME="$LAB/second-worker";;
+    *) exit 97;;
+esac
 shift
-export HOME="$LAB/remote"
 cd "$HOME"
 echo "$*" >> "$LAB/transport"
 test ! -f "$LAB/offline" || exit 255
 case "$*" in
   "uname -sm") if test -f "$LAB/platform"; then cat "$LAB/platform"; exit 0; fi;;
   *__worker*)
+    test ! -f "$LAB/disconnect" || exit 255
     if test -f "$LAB/drop"; then
       {
         IFS= read -r request
@@ -54,7 +58,7 @@ case "$*" in
           sleep .05
           n=$((n+1))
         done
-        touch "$LAB/offline"
+        test -f "$LAB/reconnect" || touch "$LAB/offline"
       } | sh -c "$*" || :
       exit 255
     fi;;
@@ -812,7 +816,7 @@ fn unknown_options_do_not_leak_into_script() {
 fn predictions_and_adaptive_admission() {
     let l = Lab::new();
     let cfg = l.dir.join("state/machines.toml");
-    fs::write(&cfg,format!("local='local'\n[machine.local]\nos='{}'\nthreads=4\nslots=1\nlimits={{cores=2.0,max_jobs=2}}\n",std::env::consts::OS)).unwrap();
+    fs::write(&cfg,format!("local='local'\n[machine.local]\nos='{}'\nthreads=4\nslots=1\nlimits={{cores=1024.0,max_jobs=2}}\n",std::env::consts::OS)).unwrap();
     let command = "touch $LAB/$CFLEET_THREADS-$MARK; while ! test -f $LAB/finish;do sleep .05;done";
     fs::write(l.dir.join("finish"), "").unwrap();
     l.ok(&["run", "sample", "--env", "MARK=seed", command]);
@@ -870,7 +874,11 @@ fn simultaneous_callers_do_not_share_mirrors() {
         .spawn()
         .unwrap(),
     );
-    l.until(|| second_state.join("jobs.jsonl").exists());
+    l.until(|| {
+        fs::read_to_string(second_state.join("state.json"))
+            .is_ok_and(|s| s.contains("\"retry_after\":{\"helper\""))
+    });
+    assert!(!second_state.join("jobs.jsonl").exists());
     assert!(!l.dir.join("remote/second").exists());
     fs::write(l.dir.join("remote/release"), "").unwrap();
     assert_eq!([first.code(), second.code()], [0, 0]);
@@ -1059,7 +1067,11 @@ fn activity_heartbeat_blocks_then_releases() {
     )
     .unwrap();
     let job = l.start(&["run", "test", "touch $LAB/ran"]);
-    l.until(|| l.dir.join("state/jobs.jsonl").exists());
+    l.until(|| {
+        fs::read_to_string(l.dir.join("state/state.json"))
+            .is_ok_and(|s| s.contains("\"retry_after\":{\"local\""))
+    });
+    assert!(!l.dir.join("state/jobs.jsonl").exists());
     assert!(!l.dir.join("ran").exists());
     fs::write(file, "idle\n").unwrap();
     assert_eq!(job.code(), 0);
@@ -1787,4 +1799,349 @@ fn inventory_cannot_be_staged_inside_a_project() {
     }
     assert!(!stage.exists());
     assert!(!l.dir.join("executed").exists());
+}
+
+#[test]
+fn group_cleanup_survives_success_and_worker_death() {
+    for kill in [false, true] {
+        let l = Lab::new();
+        let script = if kill {
+            "echo $PPID > $LAB/pid; (sleep 1; touch $LAB/escaped) & wait"
+        } else {
+            "(sleep 1; touch $LAB/escaped) & true"
+        };
+        let job = l.start(&["run", "group", script]);
+        if kill {
+            l.until(|| {
+                fs::read_to_string(l.dir.join("pid")).is_ok_and(|s| s.trim().parse::<i32>().is_ok())
+            });
+            let pid: i32 = fs::read_to_string(l.dir.join("pid"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(pid > 1);
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+            assert_eq!(job.code(), 255);
+        } else {
+            assert_eq!(job.code(), 0)
+        }
+        l.ok(&["run", "group", "true"]);
+        thread::sleep(Duration::from_millis(1050));
+        assert!(!l.dir.join("escaped").exists());
+    }
+}
+#[test]
+fn term_allows_cleanup_before_group_kill() {
+    let l = Lab::new();
+    let job = l.start(&[
+        "here",
+        "--",
+        "sh",
+        "-c",
+        "trap 'sleep .4; touch saved; exit' TERM; touch ready; while :; do sleep .1; done",
+    ]);
+    l.until(|| l.project.join("ready").exists());
+    l.ok(&["mine", "local", "--now"]);
+    assert_eq!(job.code(), 250);
+    assert!(l.project.join("saved").exists());
+}
+#[test]
+fn disconnect_never_replays_an_unmarked_worker() {
+    for reconnect in [true, false] {
+        let l = Lab::new();
+        l.worker();
+        fs::write(l.dir.join("drop"), "").unwrap();
+        if reconnect {
+            fs::write(l.dir.join("reconnect"), "").unwrap()
+        }
+        let job = l.start(&["run", "once", "echo once >> $LAB/running; sleep 30"]);
+        assert_eq!(job.code(), 255);
+        assert_eq!(fs::read_to_string(l.dir.join("running")).unwrap(), "once\n");
+        assert_eq!(
+            l.json(&["ledger", "--jobs"])["jobs"][0]["how"],
+            if reconnect { "disconnected" } else { "lost" }
+        );
+    }
+}
+#[test]
+fn heartbeat_does_not_block_on_queue_writer() {
+    let l = Lab::new();
+    let job = l.start(&[
+        "run",
+        "contended",
+        "echo x >> $LAB/count; while test ! -f $LAB/release; do sleep .1; done",
+    ]);
+    l.until(|| l.dir.join("count").exists());
+    let lock = fs::File::open(l.dir.join("state/mutex")).unwrap();
+    lock.lock().unwrap();
+    thread::sleep(Duration::from_millis(10600));
+    drop(lock);
+    fs::write(l.dir.join("release"), "").unwrap();
+    assert_eq!(job.code(), 0);
+    assert_eq!(fs::read_to_string(l.dir.join("count")).unwrap(), "x\n");
+    assert_eq!(l.json(&["ledger"])["attempts"], 1);
+}
+#[test]
+fn snapshot_keeps_build_scripts_export_ignored_and_owned_paths() {
+    let l = Lab::new();
+    for path in [
+        "scripts/build",
+        "tests/source",
+        "target",
+        "out",
+        "skip/owned",
+        "skip/other",
+    ] {
+        let p = l.project.join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, "committed").unwrap();
+    }
+    fs::write(l.project.join(".gitattributes"), "tests export-ignore\n").unwrap();
+    fs::write(
+        l.project.join("cfleet.toml"),
+        "name='work'\nskip=['skip']\n[lanes]\ncheck=['skip/owned']\n",
+    )
+    .unwrap();
+    l.git(&["init", "-q"]);
+    l.git(&["add", "."]);
+    l.git(&["commit", "-qm", "fixture"]);
+    fs::write(l.project.join("skip/owned"), "edited").unwrap();
+    fs::write(l.project.join("scripts/build"), "edited").unwrap();
+    fs::write(l.project.join("private.key"), "ignored").unwrap();
+    let dest = l.dir.join("dest");
+    l.ok(&["stage", "check", dest.to_str().unwrap()]);
+    for path in ["scripts/build", "tests/source", "target", "out"] {
+        assert_eq!(fs::read_to_string(dest.join(path)).unwrap(), "committed");
+    }
+    assert_eq!(
+        fs::read_to_string(dest.join("skip/owned")).unwrap(),
+        "edited"
+    );
+    assert!(!dest.join("skip/other").exists());
+    let output = l
+        .cmd(&["stage", "all", l.dir.join("all").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr).contains("private.key"));
+    success(output);
+}
+#[test]
+fn drain_cannot_reserve_itself_with_permission() {
+    let l = Lab::new();
+    let script = "touch $LAB/started; while test ! -f $LAB/release; do sleep .05; done";
+    fs::write(l.dir.join("release"), "").unwrap();
+    l.ok(&["run", "example", script]);
+    fs::remove_file(l.dir.join("release")).unwrap();
+    fs::remove_file(l.dir.join("started")).unwrap();
+    let log = l.dir.join("state/jobs.jsonl");
+    let mut row: Value = serde_json::from_slice(&fs::read(&log).unwrap()).unwrap();
+    row["run_ms"] = 120000.into();
+    fs::write(log, format!("{row}\n")).unwrap();
+    l.ok(&["mine", "local", "--in", "1"]);
+    let job = l.start(&[
+        "run",
+        "example",
+        "-t",
+        "1",
+        "--allowed",
+        "owner approved",
+        script,
+    ]);
+    l.until(|| l.dir.join("started").exists());
+    thread::sleep(Duration::from_millis(750));
+    fs::write(l.dir.join("release"), "").unwrap();
+    assert_eq!(job.code(), 0);
+    assert_eq!(l.json(&["ledger"])["attempts"], 2);
+}
+#[test]
+fn owner_delay_units_quick_inspection_and_word_arguments() {
+    let l = Lab::new();
+    assert_eq!(l.ok(&["run", "one", "echo", "a", "b"]), "a b\n");
+    for (s, secs) in [("10", 600), ("3h", 10800), ("1.5h", 5400)] {
+        let start = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let v = l.json(&["mine", "local", "--in", s]);
+        let deadline = v["mine"]["local"]["deadline"].as_u64().unwrap();
+        assert!((deadline - start).abs_diff(secs * 1000) < 1000);
+        assert!(
+            v["mine"]["local"]["until"]
+                .as_u64()
+                .unwrap()
+                .abs_diff(deadline + 7200000)
+                < 1000
+        );
+    }
+    l.ok(&["mine", "local", "--now"]);
+    assert_eq!(l.start(&["run", "one", "--quick", "true"]).code(), 0);
+}
+
+#[test]
+fn foreground_rule_holds_other_projects_before_upload() {
+    let l = Lab::new();
+    l.worker();
+    fs::write(
+        l.project.join("cfleet.toml"),
+        "name='first'\nlinux='.'\nplaying='test -f $LAB/playing'\n",
+    )
+    .unwrap();
+    l.ok(&["run", "setup", "true"]);
+    fs::write(l.project.join("cfleet.toml"), "name='second'\nlinux='.'\n").unwrap();
+    fs::write(l.dir.join("transport"), "").unwrap();
+    fs::write(l.dir.join("playing"), "").unwrap();
+    let job = l.start(&[
+        "run",
+        "waiting",
+        "--on",
+        "helper",
+        "--why",
+        "fixture",
+        "touch $LAB/started",
+    ]);
+    l.until(|| {
+        fs::read_to_string(l.dir.join("state/state.json"))
+            .is_ok_and(|s| s.contains("\"retry_after\":{\"helper\""))
+    });
+    assert!(!l.dir.join("started").exists());
+    assert!(
+        !fs::read_to_string(l.dir.join("transport"))
+            .unwrap()
+            .contains("rsync --server")
+    );
+    assert_eq!(l.json(&["ledger"])["attempts"], 1);
+    fs::remove_file(l.dir.join("playing")).unwrap();
+    assert_eq!(job.code(), 0);
+    assert_eq!(l.json(&["ledger"])["attempts"], 2);
+}
+#[test]
+fn parallel_lane_outputs_can_replace_managed_files() {
+    let l = Lab::new();
+    l.worker();
+    let job = l.start(&[
+        "run",
+        "both",
+        "--on",
+        "helper",
+        "--why",
+        "fixture",
+        "touch $LAB/ready; while ! test -f $LAB/done; do sleep .05; done; echo second > out/result",
+    ]);
+    l.until(|| l.dir.join("ready").exists());
+    l.ok(&[
+        "run",
+        "both",
+        "--on",
+        "local",
+        "--why",
+        "fixture",
+        "echo first > out/result",
+    ]);
+    fs::write(l.dir.join("done"), "").unwrap();
+    assert_eq!(job.code(), 0);
+    assert_eq!(
+        fs::read_to_string(l.project.join("out/both/result")).unwrap(),
+        "second\n"
+    );
+}
+#[test]
+fn direct_queue_handles_offline_and_aliases_of_a_directory() {
+    let l = Lab::new();
+    l.worker();
+    fs::write(l.dir.join("offline"), "").unwrap();
+    assert_eq!(l.start(&["queue", "helper", "--", "true"]).code(), 75);
+    let a = l.start(&[
+        "queue",
+        "local",
+        "--no-gpu",
+        "-t",
+        "1",
+        "--dir",
+        ".",
+        "--lane",
+        "one",
+        "--",
+        "touch start; while ! test -f release; do sleep .05; done",
+    ]);
+    l.until(|| l.project.join("start").exists());
+    let b = l.start(&[
+        "queue",
+        "local",
+        "--no-gpu",
+        "-t",
+        "1",
+        "--dir",
+        l.project.to_str().unwrap(),
+        "--lane",
+        "two",
+        "--",
+        "touch second",
+    ]);
+    l.until(|| {
+        l.json(&["status"])["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["running"] == 2)
+    });
+    thread::sleep(Duration::from_millis(350));
+    assert!(!l.project.join("second").exists());
+    fs::write(l.project.join("release"), "").unwrap();
+    assert_eq!(a.code(), 0);
+    assert_eq!(b.code(), 0);
+}
+
+#[test]
+fn two_worker_reference_contract() {
+    let l = Lab::new();
+    let cfg = l.dir.join("state/machines.toml");
+    fs::write(
+        &cfg,
+        fs::read_to_string(&cfg).unwrap()
+            + r#"
+[machine.one]
+os='macos'
+ssh='fixture'
+threads=2
+[machine.two]
+os='macos'
+ssh='second'
+threads=2
+"#,
+    )
+    .unwrap();
+    fs::create_dir(l.dir.join("second-worker")).unwrap();
+    fs::write(l.dir.join("platform"), "Darwin arm64").unwrap();
+    let dir = l.dir.join("state/workers/macos-aarch64");
+    fs::create_dir_all(&dir).unwrap();
+    fs::copy(BIN, dir.join("cfleet")).unwrap();
+    let place = |flags: &[&str]| {
+        let mut args = vec!["mac", "example", "--needs", "mac", "--no-gpu"];
+        args.extend(flags);
+        args.push("echo \"$FLEET_MACHINE\"");
+        let result = l.cmd(&args).output().unwrap();
+        (
+            result.status.code().unwrap(),
+            String::from_utf8(result.stdout).unwrap(),
+        )
+    };
+    let first = ["--on", "one", "--why", "fixture"];
+    assert_eq!(place(&first), (0, "one\n".into()));
+    l.ok(&["mine", "one", "--now"]);
+    // Keep the pool independent of whether the host itself is a Mac.
+    l.ok(&["mine", "local"]);
+    assert_eq!(place(&[]), (0, "two\n".into()));
+    assert_eq!(
+        place(&["--on", "one", "--allowed", "permitted once"]),
+        (0, "one\n".into())
+    );
+    assert_eq!(
+        place(&["--on", "one", "--why", "inspect", "--quick"]),
+        (0, "one\n".into())
+    );
+    assert_eq!(place(&[]), (0, "two\n".into()));
+    l.ok(&["mine", "one", "--off"]);
+    fs::write(l.dir.join("disconnect"), "").unwrap();
+    assert_eq!(place(&first), (255, String::new()));
 }

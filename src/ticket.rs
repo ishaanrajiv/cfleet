@@ -55,15 +55,16 @@ pub fn serve(home: &Path, pool: &Pool) -> Result<i32> {
     });
     let mut admitted = None;
     loop {
-        let msg = lease.change(|s, i| {
-            if admitted.is_none() {
-                admitted = s.admit(pool, i);
-            }
+        if admitted.is_none() {
+            admitted = lease.change(|s, i| Ok(s.admit(pool, i)))?;
+        }
+        let msg = lease.observe(|s, i| {
             let j = &s.jobs[i];
             let deadline = s
                 .mine
                 .get(&name)
                 .and_then(|h| h.deadline)
+                .filter(|_| !j.quick)
                 .filter(|d| j.grant.as_ref() != Some(&name) || *d > j.queued);
             let remaining = deadline.map(|d| d.saturating_sub(now()));
             Ok(Update {
@@ -71,6 +72,7 @@ pub fn serve(home: &Path, pool: &Pool) -> Result<i32> {
                 pulse: Pulse {
                     remaining_ms: remaining,
                     stop: remaining == Some(0),
+                    disconnected: false,
                     free: s.free.as_ref().is_some_and(|(k, _)| k == &name),
                     rank: s
                         .jobs

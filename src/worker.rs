@@ -74,9 +74,20 @@ impl End {
 #[derive(Serialize, Deserialize, Default)]
 pub struct Pulse {
     pub stop: bool,
+    #[serde(skip)]
+    pub disconnected: bool,
     pub free: bool,
     pub rank: u32,
     pub remaining_ms: Option<u64>,
+}
+impl Pulse {
+    fn ending(&self) -> End {
+        if self.disconnected {
+            End::new(255, "disconnected")
+        } else {
+            End::new(250, "stopped")
+        }
+    }
 }
 // Shell selection belongs to the executing host. Direct calls already
 // supply an argv and must never be re-parsed as shell code.
@@ -90,10 +101,12 @@ pub fn execute(
     req: &Request,
     dir: &Path,
     here: bool,
+    base: &Path,
+    permit: Option<&capacity::Permit>,
     mut poll: impl FnMut() -> Result<Pulse>,
 ) -> Result<End> {
     use limits::Decision;
-    let mut monitor = limits::Monitor::new(&req.policy);
+    let mut monitor = limits::Monitor::new(&req.policy, base)?;
     match monitor.update(false) {
         Decision::Wait(reason) => {
             eprintln!("cfleet: waiting for {reason}");
@@ -113,6 +126,19 @@ pub fn execute(
         cmd.args(["-c", first]);
         cmd
     };
+    if cfg!(target_os = "macos")
+        && !req.policy.normal
+        && req.policy.present(&monitor.reading)
+        && let Some(qos) = &req.policy.limits.qos
+    {
+        let mut clamp = Command::new("/usr/bin/taskpolicy");
+        clamp
+            .arg("-c")
+            .arg(qos)
+            .arg(cmd.get_program())
+            .args(cmd.get_args());
+        cmd = clamp;
+    }
     if req.policy.limits.systemd_scope && !req.policy.nested {
         // A scope keeps the caller's I/O and process group while limiting
         // aggregate CPU use across children that reset their affinity.
@@ -180,41 +206,28 @@ pub fn execute(
             });
         }
     }
+    let _cpus = permit.map(|p| p.cpus.as_slice()).unwrap_or_default();
     #[cfg(target_os = "linux")]
-    {
-        // Preserve the inherited CPU mask, narrowing it to the granted width.
-        // Spread competing jobs over different starting cores.
+    if !_cpus.is_empty() {
         unsafe {
             let mut mask: libc::cpu_set_t = std::mem::zeroed();
-            let size = std::mem::size_of_val(&mask);
-            if libc::sched_getaffinity(0, size, &mut mask) == 0 {
-                let cpus: Vec<_> = (0..libc::CPU_SETSIZE as usize)
-                    .filter(|&i| libc::CPU_ISSET(i, &mask))
-                    .collect();
-                if cpus.len() > req.threads as usize {
-                    libc::CPU_ZERO(&mut mask);
-                    for &cpu in cpus
-                        .iter()
-                        .cycle()
-                        .skip(std::process::id() as usize % cpus.len())
-                        .take(req.threads as usize)
-                    {
-                        libc::CPU_SET(cpu, &mut mask)
-                    }
-                    cmd.pre_exec(move || {
-                        if libc::sched_setaffinity(0, size, &mask) != 0 {
-                            Err(std::io::Error::last_os_error())
-                        } else {
-                            Ok(())
-                        }
-                    });
-                }
+            for &cpu in _cpus {
+                libc::CPU_SET(cpu, &mut mask)
             }
+            cmd.pre_exec(move || {
+                if libc::sched_setaffinity(0, std::mem::size_of_val(&mask), &mask) != 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
         }
     }
-    if poll()?.stop || cancelled() {
-        return Ok(End::new(250, "stopped"));
+    let initial = poll()?;
+    if initial.stop || cancelled() {
+        return Ok(initial.ending());
     }
+    let guard = lifetime::Guard::arm(&mut cmd)?;
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -222,19 +235,41 @@ pub fn execute(
             return Ok(End::new(127, "spawn failed"));
         }
     };
+    let mut awake =
+        if cfg!(target_os = "macos") && req.policy.limits.keep_awake && !req.policy.quick {
+            Command::new("/usr/bin/caffeinate")
+                .args(["-i", "-w", &child.id().to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()
+        } else {
+            None
+        };
     let began = Instant::now();
     let limit = req.policy.limit.map(Duration::from_secs);
     let group = -(child.id() as i32);
+    let mut sample = Instant::now();
     let mut paused = None::<Instant>;
     let mut paused_ms = 0;
     let mut end = loop {
-        if let Some(status) = child.try_wait()? {
+        if lifetime::exited(child.id())? {
+            drop(guard);
+            let status = child.wait()?;
             break End::new(
                 status
                     .code()
                     .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)),
                 if status.success() { "passed" } else { "failed" },
             );
+        }
+        if req.policy.limits.cores.is_some()
+            && cfg!(target_os = "linux")
+            && sample.elapsed().as_secs() >= 5
+        {
+            limits::sample_busy(base);
+            sample = Instant::now();
         }
         let check = poll();
         if let Ok(p) = &check {
@@ -252,18 +287,19 @@ pub fn execute(
                 libc::kill(group, libc::SIGCONT);
                 libc::kill(group, libc::SIGTERM);
             }
-            thread::sleep(Duration::from_millis(150));
-            unsafe {
-                libc::kill(group, libc::SIGKILL);
+            let grace = Instant::now();
+            while grace.elapsed() < Duration::from_secs(3) && !lifetime::exited(child.id())? {
+                thread::sleep(Duration::from_millis(40));
             }
+            drop(guard);
             child.wait()?;
-            check?;
+            let pulse = check?;
             break if timeout {
                 End::new(124, "timeout")
             } else if cancelled() {
                 End::new(cancel_code(), "cancelled")
             } else {
-                End::new(250, "stopped")
+                pulse.ending()
             };
         }
         if let Decision::Wait(reason) = state {
@@ -282,6 +318,10 @@ pub fn execute(
         }
         thread::sleep(Duration::from_millis(80));
     };
+    if let Some(c) = &mut awake {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
     end.paused_ms = paused_ms + paused.map_or(0, |t| t.elapsed().as_millis() as u64);
     end.reading = Some(monitor.reading);
     // Each one-shot supervisor runs exactly one job. POSIX reports KB on
@@ -331,7 +371,8 @@ fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<Pulse>)
     } else {
         None
     };
-    let _permit = if req.policy.nested {
+    let account = shared_base.as_deref().unwrap_or(base);
+    let permit = if req.policy.nested {
         None
     } else {
         let Some(permit) = capacity::Permit::acquire(shared_base.as_deref().unwrap_or(base), req)?
@@ -347,17 +388,31 @@ fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<Pulse>)
     let incoming = base.join("incoming").join(&req.key);
     let lock_dir = base.join("locks");
     mkdir(&lock_dir)?;
+    let lock_name = if let Some(path) = &req.direct
+        && !req.here
+    {
+        match path.canonicalize() {
+            Ok(path) => files::hash(path.as_os_str().as_encoded_bytes()),
+            Err(e) => {
+                eprintln!("cfleet: {e}");
+                return finish(End::new(127, "spawn failed"));
+            }
+        }
+    } else {
+        req.mirror.clone()
+    };
     let lock = fs::File::options()
         .create(true)
         .append(true)
-        .open(lock_dir.join(&req.mirror))?;
+        .open(lock_dir.join(lock_name))?;
     if !req.policy.quick {
         loop {
             match lock.try_lock() {
                 Ok(()) => break,
                 Err(fs::TryLockError::WouldBlock) => {
-                    if poll()?.stop || cancelled() {
-                        return finish(End::new(250, "stopped"));
+                    let p = poll()?;
+                    if p.stop || cancelled() {
+                        return finish(p.ending());
                     }
                     thread::sleep(Duration::from_millis(80))
                 }
@@ -366,7 +421,7 @@ fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<Pulse>)
         }
     }
     if let Some(path) = &req.direct {
-        let end = execute(req, path, req.here, poll)?;
+        let end = execute(req, path, req.here, account, permit.as_ref(), poll)?;
         return finish(end);
     }
     if !req.policy.quick {
@@ -391,7 +446,7 @@ fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<Pulse>)
         }
     }
     if req.policy.quick {
-        let end = execute(req, &dir, false, poll)?;
+        let end = execute(req, &dir, false, account, permit.as_ref(), poll)?;
         return finish(end);
     }
     let out = dir.join("out");
@@ -402,9 +457,9 @@ fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<Pulse>)
     } else {
         output_versions(&out)?
     };
-    let end = execute(req, &dir, false, poll)?;
+    let end = execute(req, &dir, false, account, permit.as_ref(), poll)?;
 
-    if end.how != "stopped" && end.how != "cancelled" {
+    if !matches!(end.how.as_str(), "stopped" | "cancelled" | "disconnected") {
         for (rel, digest) in output_versions(&out)? {
             if before.get(&rel) == Some(&digest) || out.join(&rel).is_symlink() {
                 continue;
@@ -459,6 +514,9 @@ pub fn serve(local: bool) -> Result<i32> {
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    if !latest.stop {
+                        latest.disconnected = true;
+                    }
                     latest.stop = true;
                     break;
                 }
@@ -466,6 +524,7 @@ pub fn serve(local: bool) -> Result<i32> {
         }
         let elapsed = last.elapsed();
         Ok(Pulse {
+            disconnected: latest.disconnected || elapsed > Duration::from_secs(20),
             stop: latest.stop
                 || elapsed > Duration::from_secs(20)
                 || latest

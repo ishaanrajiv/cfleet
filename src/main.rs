@@ -19,6 +19,7 @@ mod files;
 mod handoff;
 mod history;
 mod install;
+mod lifetime;
 mod limits;
 mod queue;
 mod report;
@@ -136,6 +137,8 @@ enum Action {
     },
     #[command(hide = true, name = "__inspect")]
     Inspect,
+    #[command(hide = true, name = "__check")]
+    Check,
     #[command(hide = true, name = "__ticket")]
     Ticket,
     #[command(hide = true, name = "__reserve")]
@@ -278,6 +281,8 @@ struct Task {
     #[arg(long,value_parser=["all"],env="CFLEET_FETCH")]
     fetch: Option<String>,
     command: String,
+    #[arg(hide = true)]
+    words: Vec<String>,
 }
 #[derive(Args)]
 struct Mine {
@@ -296,13 +301,17 @@ fn duration(s: &str) -> Result<u64, String> {
         Some(b's') => (&s[..s.len() - 1], 1),
         Some(b'm') => (&s[..s.len() - 1], 60),
         Some(b'h') => (&s[..s.len() - 1], 3600),
-        _ => (s, 1),
+        _ => (s, 60),
     };
-    v.parse::<u64>()
+    if !v.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return Err("invalid duration".into());
+    }
+    v.parse::<f64>()
         .ok()
-        .and_then(|x| x.checked_mul(f))
-        .filter(|n| (1..=21600).contains(n))
-        .ok_or("use 1s to 6h".into())
+        .map(|n| n * f as f64 * 1000.)
+        .filter(|n| *n > 0. && *n <= 21600000.)
+        .map(|n| n.ceil() as u64)
+        .ok_or("use a positive delay up to 6h".into())
 }
 fn now() -> u64 {
     SystemTime::now()
@@ -356,6 +365,9 @@ fn entry() -> Result<i32> {
         args.insert(i, "--machine".into());
     }
     let Cli { mut action, json } = Cli::parse_from(&args);
+    if matches!(action, Action::Check) {
+        return handoff::check_worker();
+    }
     if matches!(action, Action::Reserve) {
         return handoff::serve();
     }

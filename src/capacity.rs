@@ -4,6 +4,8 @@ use crate::*;
 use fs::File;
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Demand {
+    #[serde(default)]
+    cpus: Vec<usize>,
     threads: u32,
     slots: u32,
     total: u32,
@@ -19,6 +21,7 @@ impl Demand {
     pub fn new(m: &Machine, j: &Job, name: &str) -> Self {
         let estimate = j.estimates.get(name);
         Self {
+            cpus: vec![],
             threads: j.threads,
             slots: m.slots,
             total: m.threads,
@@ -31,7 +34,7 @@ impl Demand {
             quick: j.quick,
         }
     }
-    fn fits(&self, others: &[Self], limits: &limits::Limits) -> bool {
+    fn fits(&self, others: &[Self], limits: &limits::Limits, busy: Option<f64>) -> bool {
         if others.iter().any(|o| o.alone) {
             return false;
         }
@@ -57,7 +60,9 @@ impl Demand {
         if n < self.slots && used + self.threads <= self.total {
             return true;
         }
-        let adaptive = limits.cores.is_some_and(|max| cores <= max)
+        let adaptive = limits
+            .cores
+            .is_some_and(|max| cores.max(busy.unwrap_or(0.) + self.cores) <= max)
             && n < limits.max_jobs.unwrap_or(self.slots);
         if adaptive && limits.min_memory_percent > 0 {
             let reading = limits::Reading::observe(limits);
@@ -83,6 +88,7 @@ impl Demand {
 }
 pub struct Permit {
     _file: File,
+    pub cpus: Vec<usize>,
     _legacy: Vec<File>,
     path: PathBuf,
 }
@@ -125,7 +131,12 @@ impl Permit {
                 Err(e) => return Err(e.into()),
             }
         }
-        if !demand.fits(&active, &policy.limits) {
+        let busy = if policy.limits.cores.is_some() {
+            limits::sample_busy(base)
+        } else {
+            None
+        };
+        if !demand.fits(&active, &policy.limits, busy) {
             return Ok(None);
         }
         let mut legacy = Vec::new();
@@ -155,9 +166,12 @@ impl Permit {
         let path = dir.join(key);
         let mut file = File::create_new(&path)?;
         file.lock()?;
-        file.write_all(&serde_json::to_vec(demand)?)?;
+        let mut allocation = demand.clone();
+        allocation.cpus = allocate(available(), &active, demand.threads);
+        file.write_all(&serde_json::to_vec(&allocation)?)?;
         Ok(Some(Self {
             _file: file,
+            cpus: allocation.cpus,
             path,
             _legacy: legacy,
         }))
@@ -183,4 +197,69 @@ fn try_legacy(prefix: &str, slot: &str) -> Result<Option<File>> {
     Ok(fs::symlink_metadata(&path)
         .is_ok_and(|now| (held.dev(), held.ino()) == (now.dev(), now.ino()))
         .then_some(f))
+}
+
+#[cfg(target_os = "linux")]
+fn available() -> Vec<usize> {
+    unsafe {
+        let mut mask: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of_val(&mask), &mut mask) != 0 {
+            return vec![];
+        }
+        (0..libc::CPU_SETSIZE as usize)
+            .filter(|&i| libc::CPU_ISSET(i, &mask))
+            .collect()
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn available() -> Vec<usize> {
+    vec![]
+}
+
+fn allocate(mut cpus: Vec<usize>, active: &[Demand], threads: u32) -> Vec<usize> {
+    // All reservations are serialized by the per-worker admission mutex.
+    cpus.sort_by_cached_key(|cpu| active.iter().filter(|job| job.cpus.contains(cpu)).count());
+    cpus.truncate(threads as usize);
+    cpus
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn affinity_is_disjoint_and_live_demand_can_block_extra_jobs() {
+        let template = Demand {
+            cpus: vec![],
+            threads: 4,
+            slots: 1,
+            total: 16,
+            gpu_slots: 1,
+            cores: 0.5,
+            peak_mb: 64,
+            alone: false,
+            cuda: false,
+            gpu: false,
+            quick: false,
+        };
+        let mut live = vec![];
+        for _ in 0..4 {
+            let cpus = allocate((2..18).collect(), &live, 4);
+            assert_eq!(cpus.len(), 4);
+            assert!(
+                live.iter()
+                    .all(|o| o.cpus.iter().all(|n| !cpus.contains(n)))
+            );
+            live.push(Demand {
+                cpus,
+                ..template.clone()
+            });
+        }
+        let limits = limits::Limits {
+            cores: Some(4.),
+            max_jobs: Some(5),
+            ..Default::default()
+        };
+        assert!(template.fits(&live, &limits, Some(1.)));
+        assert!(!template.fits(&live, &limits, Some(3.8)));
+    }
 }

@@ -6,7 +6,7 @@ V1 targets Linux and macOS with one-shot SSH workers. The host suite is the deve
 
 Run `scripts/test` from this repository. It needs stable Rust with rustfmt and Clippy, Git, tar, rsync 3 and a SHA-256 utility. Cargo can use cached crates with `CARGO_NET_OFFLINE=true`. No existing inventory or SSH account is read by the fixtures.
 
-The Linux x86-64 run on 2026-12-31 passed 6 unit tests and 57 CLI tests with no skips. A separate run of `scripts/test-ssh` passed using a local OpenSSH client, one-shot sshd, disposable keys and rsync. No connection to an external machine was made.
+The Linux x86-64 run on 2026-12-31 passed 7 unit tests and 68 CLI tests with no skips. A separate run of `scripts/test-ssh` verified result collection and preservation of stdin across three successive lanes using a local OpenSSH client, one-shot sshd, disposable keys and rsync. No connection to an external machine was made.
 
 | Area | Host evidence |
 | --- | --- |
@@ -25,12 +25,30 @@ For maintainers with the Python checkout, run the following on Linux.
 ```sh
 cargo build --locked
 scripts/compare /path/to/reference --fixture
+scripts/compare-pool /path/to/reference
 cmp tests/reference.json target/reference.json
 ```
 
 The comparison copies selected scripts into disposable directories, supplies a fictional inventory and disables SSH and service management. It uses the current files from the specified checkout. The 40 cases matched revision `2a14de9` and the regenerated fixture matched byte for byte. Inspect the generated file before updating the saved cases.
 
 The cases compare exit codes, standard output, returned file contents and selected fields of machine-readable reports. They normalize machine names, changing times and job identifiers. For replay on macOS the native shell and OS capability follow the host. Neither an exact match for every JSON field nor identical terminal messages is implied.
+
+The second comparison runs two fictional worker accounts through a local SSH stand-in. Six cases matched the same revision. They cover initial placement, owner reservation, one-job permission, quick inspection, continued exclusion of ordinary jobs and transport loss. The Rust suite repeats this sequence without needing Python. Separate failure-injection tests interrupt an already running job with and without a reachable receipt.
+
+## Review follow-up
+
+The independent review of the first candidate found six high-priority failures. The fixes have local regression evidence.
+
+| Failure | Regression evidence |
+| --- | --- |
+| Background descendants escaped the worker permit | Normal return, worker death and caller death all stop the command group. A termination trap has time to save before forced cleanup. |
+| A dropped connection could rerun an ordinary command | Confirmed disconnect and missing receipt both return 255 on a non-replayable worker. Intermittent workers retain explicit replay behavior. |
+| An exception let a draining machine select itself | A long approved job with no alternative continues running. An actual replacement must confirm capacity before early handoff. |
+| Heartbeats queued behind writers | A job survived a 10.6-second lock hold and ran once. Heartbeats read atomically replaced state. |
+| Missing snapshot inputs | Tests cover scripts named build, export-ignore attributes, explicit lane paths within skipped directories and credential exclusion diagnostics. |
+| SSH cleanup consumed piped input | The real OpenSSH test processes every line in a three-lane input stream. |
+
+Additional checks cover deadline units, nonoverlapping CPU allocation, measured load, worker-wide pause rules before input transfer, concurrent output collection, directory aliases, an offline queue and multiple command arguments. A readiness check is advisory. Resource conditions can still change during a transfer. The new watchdog covers processes in the command group. A program that creates an independent session can escape group cleanup. The macOS driver counter, taskpolicy clamp and keep-awake process still need native verification. No independent re-review of these fixes has been performed.
 
 ## Migration boundaries
 
@@ -42,7 +60,8 @@ The cases compare exit codes, standard output, returned file contents and select
 
 ## Before publication
 
-- [ ] Complete independent review and address confirmed issues.
+- [x] Review the first candidate and add regression coverage for the high-priority failures.
+- [ ] Independently verify the fixes and complete native release qualification.
 - [ ] Choose a project license, audit dependency licenses, check package and command names, and add the license text.
 - [ ] Verify private vulnerability reporting, scan the candidate history and release artifacts, and review the example configuration.
 - [ ] Build matching coordinator and worker artifacts, verify checksums and test clean installation, upgrade and rollback.

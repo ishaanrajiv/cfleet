@@ -1,0 +1,94 @@
+// A one-shot watchdog inherits the worker's capacity and mirror locks.
+// The command announces its process group before exec. EOF kills that group
+// even if the worker itself was killed or the command group was suspended.
+use crate::*;
+use std::os::{
+    fd::AsRawFd,
+    unix::{net::UnixStream, process::CommandExt},
+};
+
+pub struct Guard {
+    monitor: libc::pid_t,
+    channel: Option<UnixStream>,
+}
+impl Guard {
+    pub fn arm(cmd: &mut Command) -> Result<Self> {
+        let (read, write) = UnixStream::pair()?;
+        let rx = read.as_raw_fd();
+        let tx = write.as_raw_fd();
+        // Worker already has a heartbeat thread. Only async-signal-safe
+        // system calls are allowed in the forked branch, including on error.
+        unsafe {
+            let monitor = libc::fork();
+            if monitor < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            if monitor == 0 {
+                libc::close(tx);
+                let mut group: libc::pid_t = 0;
+                let mut n = 0;
+                let size = std::mem::size_of_val(&group);
+                while n < size {
+                    let rc = libc::read(rx, (&raw mut group).cast::<u8>().add(n).cast(), size - n);
+                    if rc == 0 {
+                        libc::_exit(0)
+                    }
+                    if rc > 0 {
+                        n += rc as usize;
+                    }
+                }
+                let mut byte = 0u8;
+                while libc::read(rx, (&raw mut byte).cast(), 1) != 0 {}
+                if group > 1 {
+                    libc::kill(-group, libc::SIGKILL);
+                }
+                libc::_exit(0);
+            }
+            cmd.pre_exec(move || {
+                let pid = libc::getpid();
+                let size = std::mem::size_of_val(&pid);
+                if libc::write(tx, (&raw const pid).cast(), size) != size as isize {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+            Ok(Self {
+                monitor,
+                channel: Some(write),
+            })
+        }
+    }
+}
+impl Drop for Guard {
+    fn drop(&mut self) {
+        drop(self.channel.take());
+        unsafe {
+            while libc::waitpid(self.monitor, std::ptr::null_mut(), 0) < 0 {
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    break;
+                }
+            }
+        }
+    }
+}
+// Keep the leader unreaped until the watchdog has finished. This keeps
+// the group ID from ever being recycled under the watchdog.
+pub fn exited(pid: u32) -> Result<bool> {
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let rc = libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        );
+        if rc < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                return Ok(false);
+            }
+            return Err(e.into());
+        }
+        Ok(info.si_pid() != 0)
+    }
+}

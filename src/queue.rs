@@ -248,6 +248,22 @@ impl<'a> Lease<'a> {
             permit: Some(file),
         })
     }
+    // save() publishes complete snapshots by atomic rename. A read-only
+    // heartbeat must never queue behind a writer or prolong a deadline.
+    pub fn observe<T>(&self, f: impl FnOnce(&State, usize) -> Result<T>) -> Result<T> {
+        let mut state: State = serde_json::from_reader(File::open(self.dir.join("state.json"))?)?;
+        let at = now();
+        state.mine.retain(|_, h| h.until > at);
+        if state.free.as_ref().is_some_and(|(_, t)| *t <= at) {
+            state.free = None
+        }
+        let i = state
+            .jobs
+            .iter()
+            .position(|j| j.id == self.id)
+            .context("queue entry disappeared")?;
+        f(&state, i)
+    }
     pub fn change<T>(&self, f: impl FnOnce(&mut State, usize) -> Result<T>) -> Result<T> {
         edit(self.dir, |s| {
             let i = s
@@ -259,16 +275,28 @@ impl<'a> Lease<'a> {
         })
     }
     pub fn record(&self, r: Record) -> Result<()> {
-        self.change(|_, _| {
-            let mut line = serde_json::to_vec(&r)?;
-            line.push(b'\n');
-            File::options()
-                .create(true)
-                .append(true)
-                .open(self.dir.join("jobs.jsonl"))?
-                .write_all(&line)?;
-            Ok(())
-        })
+        // Logging must not wait on a busy admission mutex. Never leave a
+        // partial record visible when compacting an oversized ledger.
+        let writer = File::options()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("ledger.lock"))?;
+        writer.lock()?;
+        let path = self.dir.join("jobs.jsonl");
+        let mut line = serde_json::to_vec(&r)?;
+        line.push(b'\n');
+        let mut out = File::options().create(true).append(true).open(&path)?;
+        out.write_all(&line)?;
+        if out.metadata()?.len() > 32 * 1024 * 1024 {
+            let bytes = fs::read(&path)?;
+            let tail = &bytes[bytes.len() / 2..];
+            if let Some(n) = tail.iter().position(|b| *b == b'\n') {
+                let mut tmp = tempfile::NamedTempFile::new_in(self.dir)?;
+                tmp.write_all(&tail[n + 1..])?;
+                tmp.persist(path)?;
+            }
+        }
+        Ok(())
     }
 }
 impl Drop for Lease<'_> {
@@ -310,7 +338,7 @@ impl State {
         Ok(())
     }
     pub fn blocked(&self, job: &Job, name: &str) -> bool {
-        self.mine.contains_key(name) && job.grant.as_deref() != Some(name)
+        !job.quick && self.mine.contains_key(name) && job.grant.as_deref() != Some(name)
     }
     pub fn preferred(&self, j: &Job) -> Vec<String> {
         let at = now();
@@ -491,6 +519,7 @@ impl State {
     pub fn choose(&self, pool: &Pool, j: &Job) -> Option<(String, u32)> {
         self.preferred(j)
             .into_iter()
+            .filter(|n| Some(n) != j.machine.as_ref())
             .find_map(|name| self.room(pool, &name, j).map(|threads| (name, threads)))
     }
     pub fn admit(&mut self, pool: &Pool, i: usize) -> Option<Job> {
@@ -608,11 +637,12 @@ pub fn control(home: &Path, pool: &Pool, action: Action, as_json: bool) -> Resul
                     if m.off {
                         s.mine.remove(n);
                     } else {
-                        let until = expiry(m.hours)?;
+                        ensure!(m.hours <= 168., "reservation cannot exceed one week");
+                        let until = expiry(m.hours)? + m.delay.unwrap_or(0);
                         let deadline = if m.now {
                             Some(now())
                         } else {
-                            m.delay.map(|sec| now() + sec * 1000)
+                            m.delay.map(|ms| now() + ms)
                         };
                         ensure!(
                             deadline.is_none_or(|t| t < until),

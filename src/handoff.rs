@@ -15,7 +15,7 @@ struct Claim {
 }
 impl Claim {
     fn acquire(&self, base: &Path) -> Result<capacity::Permit> {
-        let mut monitor = limits::Monitor::new(&self.policy);
+        let mut monitor = limits::Monitor::new(&self.policy, base)?;
         ensure!(
             matches!(monitor.update(false), limits::Decision::Run),
             "worker is not ready"
@@ -91,6 +91,7 @@ impl Guard {
 pub struct Handoff {
     pending: Option<(String, Receiver<Result<Guard>>)>,
     held: Option<Guard>,
+    pub warned: bool,
 }
 impl Handoff {
     pub fn check(
@@ -101,7 +102,7 @@ impl Handoff {
         req: &worker::Request,
         choice: Option<(String, u32)>,
     ) -> Result<bool> {
-        let Some((name, threads)) = choice else {
+        let Some((name, threads)) = choice.filter(|(n, _)| Some(n) != job.machine.as_ref()) else {
             self.pending = None;
             return Ok(false);
         };
@@ -171,5 +172,50 @@ impl Handoff {
             let _ = tx.send(Guard::get(claim, &home, host, &os));
         });
         Ok(false)
+    }
+}
+
+// Check worker-side constraints before opening an input transfer. Admission
+// is checked again under the worker lock after transport completes.
+pub fn check_worker() -> Result<i32> {
+    let base = PathBuf::from(env::var_os("HOME").context("missing home")?).join(".cache/cfleet");
+    let claim: Claim = serde_json::from_reader(std::io::stdin())?;
+    let mut monitor = limits::Monitor::new(&claim.policy, &base)?;
+    match monitor.update(false) {
+        limits::Decision::Stop => return Ok(251),
+        limits::Decision::Wait(reason) if *reason != "free disk" => {
+            eprintln!("cfleet: waiting for {reason}");
+            return Ok(250);
+        }
+        _ => (),
+    }
+    Ok(
+        if capacity::Permit::reserve(&base, &claim.key, &claim.demand, &claim.policy)?.is_some() {
+            0
+        } else {
+            250
+        },
+    )
+}
+pub fn available(host: &str, bin: &str, req: &worker::Request) -> Result<Option<worker::End>> {
+    let claim = Claim {
+        key: format!("check-{}", req.key),
+        demand: req.demand.clone(),
+        policy: req.policy.clone(),
+    };
+    let mut child = files::ssh(host)
+        .arg(format!("exec {bin} __check"))
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let sent = serde_json::to_writer(child.stdin.take().unwrap(), &claim);
+    match child.wait()?.code() {
+        Some(0) => {
+            sent?;
+            Ok(None)
+        }
+        Some(250) => Ok(Some(worker::End::new(250, "held"))),
+        Some(251) => Ok(Some(worker::End::new(251, "graphics unavailable"))),
+        Some(255) => Err(worker::Offline.into()),
+        _ => bail!("worker readiness check failed"),
     }
 }

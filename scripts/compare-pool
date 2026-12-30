@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Compare two worker accounts on a single Linux host using disposable homes."""
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+reference = Path(sys.argv[1]).resolve()
+binary = root / "target/debug/cfleet"
+
+def sample(lab, rust):
+    lab.mkdir()
+    for name in ("bin", "home", "project", "one", "two", "state"):
+        (lab/name).mkdir()
+    (lab/"home/.cache").mkdir()
+    cli = binary
+    if not rust:
+        for name in ("bin/fleet", "lib/here", "lib/macq", "lib/macq-send", "lib/stage"):
+            (lab/name).parent.mkdir(exist_ok=True)
+            shutil.copy(reference/name, lab/name)
+        cli = lab/"bin/fleet"
+    for name in ("ssh", "scp", "systemd-run", "systemctl"):
+        path = lab/"bin"/name
+        path.write_text("#!/bin/sh\nexit 97\n")
+        path.chmod(0o700)
+    (lab/"bin/ssh").write_text(r'''#!/bin/sh
+set -eu
+while test $# -gt 0; do
+  case "$1" in
+    -G) exit 1;;
+    -O) exit 0;;
+    -T) shift;;
+    -o|-F) shift 2;;
+    one|two) break;;
+    *) exit 97;;
+  esac
+done
+case "$1" in one|two) export HOME="$LAB/$1";; *) exit 97;; esac
+shift
+cd "$HOME"
+case "$*" in
+  "uname -sm") echo "Darwin arm64"; exit 0;;
+  *__worker*|*"macq-"*" run "*) if test -e "$LAB/disconnect"; then exit 255; fi;;
+esac
+exec /bin/bash -c "$*"
+''')
+    if rust:
+        artifact = lab/"state/workers/macos-aarch64"
+        artifact.mkdir(parents=True)
+        shutil.copy(binary, artifact/"cfleet")
+        config = "local='local'\n[machine.local]\nos='linux'\nthreads=4\n"
+        for name in ("one","two"):
+            config += f"[machine.{name}]\nos='macos'\nssh='{name}'\nthreads=2\n"
+        (lab/"state/machines.toml").write_text(config)
+    else:
+        config = f"""[here]
+ssh = "here"
+has = ["linux"]
+threads = 4
+most = 4
+folder = "{lab}/local"
+"""
+        for name in ("one","two"):
+            config += f"""[mac.{name}]
+enabled = true
+ssh = "{name}"
+mirrors = "mirrors"
+queue = "queue"
+has = ["mac"]
+may = ["cpu", "draw", "timing"]
+limits = {{ SLOTS = 1, FREE = 0, AWAY = 600 }}
+"""
+        (lab/"machines.toml").write_text(config)
+    project=lab/"project"
+    (project/("cfleet.toml" if rust else "fleet.toml")).write_text("name='project'\n")
+    env = dict(PATH=f"{lab}/bin:/usr/bin:/bin", LAB=str(lab), TMPDIR=str(lab),
+               HOME=str(lab/"home"), CFLEET_HOME=str(lab/"state"),
+               FLEET_STATE=str(lab/"policy"), BOTQ_DIR=str(lab/"local"),
+               FLEET_HINTS="0", PYTHONDONTWRITEBYTECODE="1")
+    def run(*args):
+        p=subprocess.run([cli,*args],cwd=project,env=env,capture_output=True,text=True,timeout=30)
+        if p.returncode not in (0,255):
+            raise RuntimeError(f"{cli.name} {args}: {p.returncode} {p.stderr[-500:]}")
+        return p.returncode, p.stdout.strip()
+    def place(*args):
+        return run("mac", "example", "--no-gpu", *args, 'echo "$FLEET_MACHINE"')
+    results = [place("--on","one","--why","setup")]
+    run("mine","one","--now")
+    results.append(place())
+    results.append(place("--allowed","permitted once"))
+    results.append(place("--on","one","--why","inspect","--quick"))
+    results.append(place())
+    run("mine","one","--off")
+    (lab/"disconnect").touch()
+    results.append(place("--on","one","--why","transport"))
+    return results
+
+with tempfile.TemporaryDirectory(dir=root/"target") as tmp:
+    want=sample(Path(tmp)/"before",False)
+    got=sample(Path(tmp)/"after",True)
+    print("Reference",want)
+    print("Rust",got)
+    if want!=got or got!=[(0,"one"),(0,"two"),(0,"one"),(0,"one"),(0,"two"),(255,"")]:
+        sys.exit("Two-worker comparison failed")
+    print("6/6 matching pool behaviors")

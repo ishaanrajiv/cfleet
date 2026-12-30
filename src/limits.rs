@@ -5,6 +5,8 @@ use std::{os::unix::process::CommandExt, process::Stdio, time::Instant};
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
     pub systemd_scope: bool,
+    pub keep_awake: bool,
+    pub qos: Option<String>,
     pub min_memory_percent: u32,
     pub min_disk_gb: u64,
     pub max_cache_gb: u64,
@@ -34,6 +36,8 @@ pub struct Policy {
     pub when_away: bool,
     pub free: bool,
     pub playing: Option<String>,
+    #[serde(default)]
+    pub project: String,
     pub old_locks: Option<String>,
     pub wait_ms: u64,
     pub limit: Option<u64>,
@@ -132,18 +136,8 @@ impl Reading {
             }
             if l.max_restarts.is_some() {
                 r.boot = number(&capture("sysctl", &["-n", "kern.boottime"]), "sec =");
-                r.restarts = fs::read_dir(root.join("Library/Logs/DiagnosticReports"))
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter(|f| {
-                        f.file_name().to_string_lossy().contains("gpuRestart")
-                            && f.metadata().and_then(|m| m.modified()).is_ok_and(|d| {
-                                d.duration_since(UNIX_EPOCH)
-                                    .is_ok_and(|t| t.as_secs() >= r.boot)
-                            })
-                    })
-                    .count() as u32;
+                let driver = capture("ioreg", &["-r", "-c", "AGXAccelerator", "-d", "1", "-w0"]);
+                r.restarts = number(&driver, "recoveryCount") as u32;
             }
         } else if l.min_memory_percent > 0 {
             let info = fs::read_to_string(root.join("proc/meminfo")).unwrap_or_default();
@@ -232,21 +226,34 @@ impl Policy {
 pub struct Monitor {
     policy: Policy,
     next: Instant,
-    skip_until: Instant,
+    rules: PathBuf,
+    began: Instant,
     pub reading: Reading,
     decision: Decision,
     pause_since: Option<Instant>,
 }
 impl Monitor {
-    pub fn new(policy: &Policy) -> Self {
-        Self {
+    pub fn new(policy: &Policy, base: &Path) -> Result<Self> {
+        let rules = base.join("rules");
+        mkdir(&rules)?;
+        if !policy.quick && !policy.project.is_empty() {
+            valid(&policy.project)?;
+            let path = rules.join(&policy.project);
+            if let Some(cmd) = &policy.playing {
+                save(&path, cmd)?;
+            } else if path.exists() {
+                let _ = fs::remove_file(path);
+            }
+        }
+        Ok(Self {
             policy: policy.clone(),
             next: Instant::now(),
-            skip_until: Instant::now(),
+            rules,
+            began: Instant::now(),
             reading: Reading::default(),
             decision: Decision::Run,
             pause_since: None,
-        }
+        })
     }
     pub fn refresh(&mut self, free: bool, rank: u32) {
         self.policy.free = free;
@@ -255,14 +262,41 @@ impl Monitor {
     pub fn update(&mut self, running: bool) -> &Decision {
         if Instant::now() >= self.next {
             self.reading = Reading::observe(&self.policy.limits);
-            if let Some(cmd) = &self.policy.playing
-                && Instant::now() >= self.skip_until
-            {
-                if let Some(playing) = rule(cmd) {
-                    self.reading.playing = playing
-                } else {
-                    self.skip_until = Instant::now() + Duration::from_secs(60)
+            if !self.policy.quick {
+                for file in fs::read_dir(&self.rules).into_iter().flatten().flatten() {
+                    if file.file_name().as_encoded_bytes().starts_with(b".") {
+                        continue;
+                    }
+                    let skip = file
+                        .path()
+                        .with_file_name(format!(".timeout-{}", file.file_name().to_string_lossy()));
+                    if skip
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() < 60))
+                    {
+                        continue;
+                    }
+                    let Some(cmd) = fs::read(file.path())
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<String>(&b).ok())
+                    else {
+                        continue;
+                    };
+                    match rule(&cmd) {
+                        Some(true) => {
+                            self.reading.playing = true;
+                            break;
+                        }
+                        Some(false) => (),
+                        None => {
+                            let _ = fs::write(skip, []);
+                        }
+                    }
                 }
+            }
+            if self.began.elapsed() >= Duration::from_secs(1800) {
+                self.policy.away = false
             }
             self.decision = self.policy.decide(&self.reading, running);
             if matches!(self.decision, Decision::Wait("battery")) && running {
@@ -364,6 +398,50 @@ pub fn probe(home: &Path, pool: &Pool, machines: &mut [Value]) {
     })
 }
 
+// Compare samples several seconds apart so a single short burst doesn't
+// gate another job. Sample both on admission and during long running work.
+pub fn sample_busy(base: &Path) -> Option<f64> {
+    if cfg!(target_os = "macos") {
+        let text = capture("ps", &["-A", "-o", "%cpu="]);
+        if text.is_empty() {
+            return None;
+        }
+        return Some(
+            text.lines()
+                .filter_map(|s| s.trim().parse::<f64>().ok())
+                .sum::<f64>()
+                / 100.,
+        );
+    }
+    let lock = fs::File::options()
+        .append(true)
+        .create(true)
+        .open(base.join("cpu-samples.lock"))
+        .ok()?;
+    lock.try_lock().ok()?;
+    let (busy, total) = cpu_ticks()?;
+    let at = now();
+    let p = base.join("cpu-samples.json");
+    let mut rows: Vec<(u64, u64, u64)> = fs::read(&p)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    rows.retain(|(t, _, _)| at.saturating_sub(*t) < 60_000);
+    if rows
+        .last()
+        .is_none_or(|(t, _, _)| at.saturating_sub(*t) >= 4000)
+    {
+        rows.push((at, busy, total));
+        let _ = save(&p, &rows);
+    }
+    let (_, b, t) = rows
+        .iter()
+        .rev()
+        .find(|(t, _, _)| at.saturating_sub(*t) >= 4000)?;
+    let cores = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1);
+    Some(cores as f64 * busy.checked_sub(*b)? as f64 / total.checked_sub(*t)?.max(1) as f64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,18 +506,6 @@ mod tests {
     #[test]
     fn darwin_commands_and_restart_reports_drive_policy() {
         let tmp = tempfile::tempdir().unwrap();
-        let reports = tmp.path().join("Library/Logs/DiagnosticReports");
-        fs::create_dir_all(&reports).unwrap();
-        for (name, time) in [
-            ("old.gpuRestart", 1),
-            ("active.gpuRestart", 200),
-            ("other.ips", 200),
-        ] {
-            fs::File::create(reports.join(name))
-                .unwrap()
-                .set_modified(UNIX_EPOCH + Duration::from_secs(time))
-                .unwrap();
-        }
         let mut policy = Policy {
             gpu: true,
             limits: Limits {
@@ -454,6 +520,7 @@ mod tests {
         let sample = |power: &str, heat: &str| {
             Reading::sample(&policy.limits, "macos", tmp.path(), |cmd, args| {
                 match (cmd,args) {
+                ("ioreg",["-r","-c","AGXAccelerator","-d","1","-w0"])=>r#""recoveryCount"=1"#,
                 ("pmset",["-g","batt"]) => power,
                 ("ioreg",["-c","IOHIDSystem","-d","4"]) => r#""HIDIdleTime" = 720345600000"#,
                 ("ioreg",["-r","-k","AppleClamshellState","-d","1"]) => r#""AppleClamshellState" = Yes"#,

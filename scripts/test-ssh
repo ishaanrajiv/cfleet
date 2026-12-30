@@ -84,4 +84,9 @@ echo seed > input
 printf 'seed\nremote\n' | cmp - out/test/data
 test -d "$lab/remote/.cache/cfleet/bin"
 test -z "$(ls -A "$lab/remote/.cache/cfleet/results")"
-echo "OpenSSH round trip passed"
+printf 'one\ntwo\nthree\n' > "$lab/lanes"
+while IFS= read -r lane; do
+  "$bin" run "$lane" --lid-ok --on remote --why integration 'echo ok > out/marker'
+done < "$lab/lanes"
+for lane in one two three; do test -f "out/$lane/marker"; done
+echo "OpenSSH round trip and caller stdin passed"
