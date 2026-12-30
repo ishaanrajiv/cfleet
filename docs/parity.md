@@ -52,3 +52,7 @@ The cases compare exit codes, standard output, returned file contents and select
 
 - Evaluate opt-in resident workers with live resource updates and reconnectable jobs. Retain the V1 SSH path and benchmark both modes.
 - Add native Windows workers and coordinators. Cover process trees, locking, quoting, ACLs, power and GPU signals, packaging and service lifecycle. WSL remains a Linux target.
+
+## Dependency notices
+
+With the locked crates cached, run `scripts/notices > target/THIRD-PARTY-NOTICES.txt` from the repository root. The script uses Python 3 and offline Cargo metadata to collect build and runtime license files for both Linux and macOS targets. It fails when a package has no license file to include. In the local check, the 56 package versions matched the union of the four Cargo dependency trees and a second run produced identical bytes. Review the generated text with the release artifacts. It covers dependencies only. The project's own license remains undecided.

@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Emit license files for the locked Rust build, without paths to the Cargo cache."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGETS = (
+    "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin", "aarch64-apple-darwin",
+)
+
+
+def collect(target):
+    raw = subprocess.check_output(
+        ["cargo", "metadata", "--offline", "--locked", "--format-version", "1",
+         "--filter-platform", target], cwd=ROOT,
+    )
+    data = json.loads(raw)
+    root_id = data["resolve"]["root"]
+    packages = {p["name"] + " v" + p["version"]: p for p in data["packages"]}
+    # metadata can resolve extra optional crates. Only include packages in
+    # Cargo's normal and build trees for the selected target.
+    tree = subprocess.check_output(
+        ["cargo", "tree", "--offline", "--locked", "--target", target,
+         "--edges", "normal,build", "--prefix", "none", "--no-dedupe",
+         "--format", "{p}", "--color", "never"], cwd=ROOT, text=True,
+    )
+    for line in sorted(set(tree.splitlines())):
+        package = packages[" ".join(line.split()[:2])]
+        if package["id"] == root_id:
+            continue
+        path = Path(package["manifest_path"]).parent
+        files = [p for p in path.iterdir() if p.is_file() and
+                 p.name.upper().startswith(("LICENSE", "COPYING", "NOTICE", "COPYRIGHT"))]
+        if package["license_file"]:
+            files.append(path / package["license_file"])
+        if not files:
+            sys.exit(f"Missing license files for {package['name']} {package['version']}")
+        yield (package["name"], package["version"], package["license"] or "See files"), files
+
+
+def main():
+    sources = {}
+    for target in TARGETS:
+        for package, files in collect(target):
+            sources.setdefault(package, set()).update(files)
+    chunks = [f"Third-party notices for {len(sources)} Rust dependencies",
+              "Build and runtime dependencies across " + ", ".join(TARGETS)]
+    for (name, version, license_id), files in sorted(sources.items()):
+        chunks.append(f"===== {name} {version} ({license_id}) =====")
+        for path in sorted(files, key=lambda p: p.name):
+            chunks.extend((path.name, path.read_text(encoding="utf-8").rstrip()))
+    print("\n\n".join(chunks))
+
+
+if __name__ == "__main__":
+    main()
