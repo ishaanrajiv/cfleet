@@ -3,6 +3,7 @@ name = "compute-fleet"
 version = "0.1.0-dev"
 edition = "2024"
 publish = false
+license = "MIT"
 description = "Schedule work across your own machines"
 
 [[bin]]

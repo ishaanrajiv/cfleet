@@ -124,3 +124,7 @@ Running the built executable requires no installation. To try an independent ver
 Run `scripts/test` on the host for formatting, linting and all Rust tests. The suite creates disposable state and SSH stand-ins. It replays the checked-in reference cases and exercises Linux and macOS target selection on the same host. No second computer, service, private checkout or cloud runner is required.
 
 For an optional real OpenSSH check, run `cargo build --locked` and `scripts/test-ssh`. The script runs a one-shot local sshd through a pipe with disposable keys. It opens no port. See [the test checklist](docs/parity.md) for the comparison method and the limits of these checks.
+
+## License
+
+[MIT](LICENSE). Release archives include the licenses of the dependencies in `THIRD-PARTY-NOTICES.txt`.

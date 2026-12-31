@@ -91,7 +91,7 @@ A second review compared both implementations in full, and reproduced the main s
 - [x] Check names. `cfleet` and `compute-fleet` were unregistered on crates.io, PyPI, npm and Homebrew on 2026-12-31. Another small project has a command called `cfleet`.
 - [x] Build a Linux x86-64 archive with `scripts/package`, verify its checksum and test installation, upgrade and rollback from it.
 - [ ] Qualify on real Macs: rsync 3 over SSH, sleep and power, graphics counters, taskpolicy and keep-awake.
-- [ ] Choose a project license and add its text. `scripts/package` refuses a release without it.
+- [x] License the project under MIT.
 - [ ] Turn on private vulnerability reporting when the repository becomes public, scan the candidate history and release artifacts, and review the example configuration.
 - [ ] Build and test the macOS and Linux Arm64 archives.
 - [ ] Obtain explicit approval for visibility changes and separately for any deployment or migration.
@@ -103,4 +103,4 @@ A second review compared both implementations in full, and reproduced the main s
 
 ## Dependency notices
 
-With the locked crates cached, run `scripts/notices > target/THIRD-PARTY-NOTICES.txt` from the repository root. The script uses Python 3 and offline Cargo metadata to collect build and runtime license files for both Linux and macOS targets. It fails when a package has no license file to include. In the local check, the 56 package versions matched the union of the four Cargo dependency trees and a second run produced identical bytes. Review the generated text with the release artifacts. It covers dependencies only. The project's own license remains undecided.
+With the locked crates cached, run `scripts/notices > target/THIRD-PARTY-NOTICES.txt` from the repository root. The script uses Python 3 and offline Cargo metadata to collect build and runtime license files for both Linux and macOS targets. It fails when a package has no license file to include. In the local check, the 56 package versions matched the union of the four Cargo dependency trees and a second run produced identical bytes. Review the generated text with the release artifacts. It covers dependencies only. The project's own license is in `LICENSE`.
