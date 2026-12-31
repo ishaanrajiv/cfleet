@@ -91,6 +91,23 @@ impl Pulse {
         }
     }
 }
+// systemd keeps a scope that ended at its memory limit, with the reason, until
+// it is told to forget it. Any other is gone once its last process is.
+fn out_of_memory(unit: &str) -> bool {
+    let systemctl = |args: &[&str]| {
+        Command::new("systemctl")
+            .arg("--user")
+            .args(args)
+            .arg(unit)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+    };
+    let full = systemctl(&["show", "-p", "Result", "--value"])
+        .is_ok_and(|o| o.stdout.trim_ascii() == b"oom-kill");
+    let _ = systemctl(&["reset-failed"]);
+    full
+}
 // A noninteractive SSH session starts with the system's own folders only.
 // Installed tools go first, as in a login shell, unless PATH has them already.
 pub fn tool_path() -> Result<std::ffi::OsString> {
@@ -157,16 +174,28 @@ pub fn execute(
             .args(cmd.get_args());
         cmd = clamp;
     }
+    let memory = req.policy.memory();
+    let mut unit = None;
     if req.policy.limits.systemd_scope && !req.policy.nested {
         // A scope keeps the caller's I/O and process group while limiting
         // aggregate CPU use across children that reset their affinity.
         let mut scope = Command::new("systemd-run");
         scope
-            .args(["--user", "--scope", "--quiet", "--collect", "-p"])
-            .arg(format!("CPUQuota={}%", u64::from(req.threads) * 100))
-            .arg("--")
-            .arg(cmd.get_program())
-            .args(cmd.get_args());
+            .args(["--user", "--scope", "--quiet", "-p"])
+            .arg(format!("CPUQuota={}%", u64::from(req.threads) * 100));
+        if let Some(gb) = memory {
+            let name = format!("cfleet-{}-{}.scope", std::process::id(), now());
+            scope
+                .arg("-p")
+                .arg(format!("MemoryMax={}M", (gb * 1024.0) as u64))
+                .arg("-p")
+                .arg(format!("MemorySwapMax={}M", (gb * 256.0) as u64))
+                .arg(format!("--unit={name}"));
+            unit = Some(name);
+        } else {
+            scope.arg("--collect");
+        }
+        scope.arg("--").arg(cmd.get_program()).args(cmd.get_args());
         cmd = scope;
     }
     cmd.current_dir(dir);
@@ -350,6 +379,17 @@ pub fn execute(
     if let Some(c) = &mut awake {
         let _ = c.kill();
         let _ = c.wait();
+    }
+    if let (Some(unit), Some(gb)) = (&unit, memory)
+        && out_of_memory(unit)
+        && matches!(end.how.as_str(), "passed" | "failed")
+    {
+        eprintln!(
+            "cfleet: OUT OF MEMORY: the job reached its limit of {gb} GB on {}, and the system ended it. The same call will fail again. Use fewer workers or smaller pieces, or --memory {} if it needs that (exit 249)",
+            req.machine,
+            (gb * 15.0).ceil() / 10.0
+        );
+        end = End::new(249, "out of memory");
     }
     end.paused_ms = paused_ms + paused.map_or(0, |t| t.elapsed().as_millis() as u64);
     end.reading = Some(monitor.reading);

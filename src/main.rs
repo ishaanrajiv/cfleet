@@ -163,8 +163,16 @@ enum Plan {
     Run(Task),
     Mac(Task),
 }
+fn memory(s: &str) -> Result<f64> {
+    let n = s.parse()?;
+    ensure!(config::gigabytes(n), "expected a number of GB above 0");
+    Ok(n)
+}
 #[derive(Args)]
 struct Direct {
+    /// GB this job may hold, in place of the machine's job_memory_gb
+    #[arg(long,value_parser=memory)]
+    memory: Option<f64>,
     /// Owner's explicit permission for this job to use one reserved machine
     #[arg(long)]
     allowed: Option<String>,
@@ -210,6 +218,9 @@ struct Direct {
 }
 #[derive(Args)]
 struct Here {
+    /// GB this job may hold, in place of the machine's job_memory_gb
+    #[arg(long,value_parser=memory)]
+    memory: Option<f64>,
     /// Owner's explicit permission for this job to use one reserved machine
     #[arg(long)]
     allowed: Option<String>,
@@ -240,6 +251,9 @@ struct Here {
 }
 #[derive(Args)]
 struct Task {
+    /// GB this job may hold, in place of the machine's job_memory_gb
+    #[arg(long,env="CFLEET_MEMORY",value_parser=memory)]
+    memory: Option<f64>,
     /// Owner's explicit permission for this job to use one reserved machine
     #[arg(long)]
     allowed: Option<String>,

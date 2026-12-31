@@ -101,6 +101,10 @@ pub struct Machine {
     pub shared: Vec<String>,
     pub may: Option<Vec<String>>,
 }
+/// Whether it can be a memory limit.
+pub fn gigabytes(n: f64) -> bool {
+    n.is_finite() && (0.01..=1e6).contains(&n)
+}
 impl Pool {
     pub fn load(dir: &Path) -> Result<Self> {
         let raw = fs::read_to_string(dir.join("machines.toml"))
@@ -125,6 +129,12 @@ impl Pool {
             ensure!(
                 !m.limits.systemd_scope || m.os == "linux",
                 "{name}: systemd_scope needs Linux"
+            );
+            ensure!(
+                m.limits
+                    .job_memory_gb
+                    .is_none_or(|n| m.limits.systemd_scope && gigabytes(n)),
+                "{name}: job_memory_gb is a number of GB above 0, and needs systemd_scope"
             );
             if *name == pool.local {
                 ensure!(

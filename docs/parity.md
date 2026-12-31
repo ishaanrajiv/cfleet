@@ -21,7 +21,7 @@ Not checked natively: heat above normal, `qos` while the owner is active, a real
 | Ownership | Owner reservations, single-job permission, release, revocation, timed drains, a successful replacement and a destination that never acknowledges. Coordinated local work uses a second disposable inventory. |
 | Recovery | Client cancellation, dead waiters, process group termination, a broken connection during execution, interrupted transfers, replay of original inputs and separation of job exits from transport failures. |
 | Workers | The transport reports Linux and Darwin on x86-64 and Arm64. Each target uses a host executable as the worker artifact. Tests also refuse an unknown target, wrong OS and missing cross build. |
-| Resource policy | Synthetic system command output, restart reports, Linux procfs and stale activity files exercise the same parsers and decisions as real readings. A stand-in checks the systemd scope arguments. |
+| Resource policy | Synthetic system command output, restart reports, Linux procfs and stale activity files exercise the same parsers and decisions as real readings. A stand-in checks the systemd scope arguments, and that a job ended at its memory limit is reported as that. |
 | Local tooling | Initialization, diagnostic checks, reporting, opt-in probing, staged installation, version activation, rollback, removal and refusal to overwrite another launcher. |
 
 ## Check the reference independently

@@ -5,6 +5,8 @@ use std::{os::unix::process::CommandExt, process::Stdio, time::Instant};
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
     pub systemd_scope: bool,
+    /// What one job may hold, in GB. A quarter as much again may be swapped out.
+    pub job_memory_gb: Option<f64>,
     pub keep_awake: bool,
     pub qos: Option<String>,
     pub min_memory_percent: u32,
@@ -41,6 +43,9 @@ pub struct Policy {
     pub old_locks: Option<String>,
     pub wait_ms: u64,
     pub limit: Option<u64>,
+    /// This job's own limit, in place of the machine's.
+    #[serde(default)]
+    pub memory_gb: Option<f64>,
     pub gpu: bool,
     pub rank: u32,
 }
@@ -178,6 +183,12 @@ pub enum Decision {
     Stop,
 }
 impl Policy {
+    /// GB this job may hold, where a scope can hold it to that.
+    pub fn memory(&self) -> Option<f64> {
+        (self.limits.systemd_scope && !self.nested)
+            .then(|| self.memory_gb.or(self.limits.job_memory_gb))
+            .flatten()
+    }
     pub fn present(&self, r: &Reading) -> bool {
         !self.free && r.idle < self.limits.away_secs.unwrap_or(600)
     }

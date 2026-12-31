@@ -1787,6 +1787,93 @@ exec "$@"
             .unwrap()
             .contains("CPUQuota=300%")
     );
+    assert!(
+        !fs::read_to_string(l.dir.join("scope"))
+            .unwrap()
+            .contains("Memory")
+    );
+}
+
+#[test]
+fn a_job_over_its_memory_limit_says_so() {
+    let l = Lab::new();
+    l.worker_os("linux");
+    fs::write(l.dir.join("platform"), "Linux x86_64").unwrap();
+    let dir = l.dir.join("state/workers/linux-x86_64");
+    fs::create_dir_all(&dir).unwrap();
+    fs::copy(BIN, dir.join("cfleet")).unwrap();
+    let p = l.dir.join("state/machines.toml");
+    let pool = fs::read_to_string(&p).unwrap();
+    for bad in [
+        "job_memory_gb=8",
+        "systemd_scope=true,job_memory_gb=0",
+        "systemd_scope=true,job_memory_gb=-1",
+    ] {
+        fs::write(&p, format!("{pool}limits={{{bad}}}\n")).unwrap();
+        let o = l.cmd(&["status"]).output().unwrap();
+        assert!(!o.status.success());
+        assert!(String::from_utf8_lossy(&o.stderr).contains("job_memory_gb"));
+    }
+    fs::write(
+        &p,
+        format!("{pool}limits={{systemd_scope=true,job_memory_gb=8}}\n"),
+    )
+    .unwrap();
+    for (name, script) in [
+        (
+            "systemd-run",
+            r#"#!/bin/sh
+while test "$1" != "--"; do echo "$1" >> "$LAB/scope"; shift; done
+shift
+exec "$@"
+"#,
+        ),
+        (
+            "systemctl",
+            r#"#!/bin/sh
+echo "$@" >> "$LAB/systemctl"
+case "$2" in show) cat "$LAB/result";; esac
+"#,
+        ),
+    ] {
+        let shim = l.dir.join("bin").join(name);
+        fs::write(&shim, script).unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let scope = || {
+        let s = fs::read_to_string(l.dir.join("scope")).unwrap();
+        fs::remove_file(l.dir.join("scope")).unwrap();
+        s
+    };
+    fs::write(l.dir.join("result"), "success\n").unwrap();
+    assert_eq!(l.ok(&["run", "check", "echo fine"]), "fine\n");
+    let s = scope();
+    assert!(s.contains("MemoryMax=8192M\n") && s.contains("MemorySwapMax=2048M\n"));
+    // Another end is still the command's own.
+    let o = l.cmd(&["run", "check", "exit 137"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(137));
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("MEMORY"));
+    scope();
+    fs::write(l.dir.join("result"), "oom-kill\n").unwrap();
+    let o = l
+        .cmd(&["run", "check", "--memory", "0.5", "exit 137"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(249));
+    assert!(
+        String::from_utf8_lossy(&o.stderr)
+            .contains("OUT OF MEMORY: the job reached its limit of 0.5 GB on helper")
+    );
+    let s = scope();
+    assert!(s.contains("MemoryMax=512M\n") && s.contains("MemorySwapMax=128M\n"));
+    let unit = s.lines().find_map(|l| l.strip_prefix("--unit=")).unwrap();
+    assert!(
+        fs::read_to_string(l.dir.join("systemctl"))
+            .unwrap()
+            .contains(&format!("--user reset-failed {unit}\n"))
+    );
+    let how = l.json(&["ledger", "--jobs"]).to_string();
+    assert!(how.contains("out of memory"), "{how}");
 }
 
 #[test]
