@@ -160,6 +160,7 @@ pub struct Project {
     #[serde(deserialize_with = "lane_paths")]
     pub lanes: Map<String, Vec<String>>,
     pub skip: Vec<String>,
+    pub allow_private: Vec<String>,
     pub needs: Map<String, String>,
     pub only: Map<String, String>,
     pub env: Map<String, String>,

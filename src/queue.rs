@@ -68,7 +68,22 @@ pub struct State {
     pub mine: Map<String, Hold>,
     pub free: Option<(String, u64)>,
     pub avoid: Map<String, Map<String, Hold>>,
+    /// Machines that didn't answer, and until when others go first.
+    #[serde(default)]
+    pub down: Map<String, u64>,
+    /// Exclusive jobs that ran one after another on a machine.
+    #[serde(default)]
+    pub rows: Map<String, Row>,
 }
+// Emptying a machine is what an exclusive job costs the others. So the next
+// one follows it directly, until such a row has lasted ROW.
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct Row {
+    spent: u64,
+    ended: u64,
+}
+const ROW: u64 = 300_000;
+const ROW_GAP: u64 = 10_000;
 #[derive(Serialize, Deserialize)]
 pub struct Record {
     #[serde(flatten)]
@@ -120,7 +135,7 @@ pub fn edit<T>(dir: &Path, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T>
             Ok(()) => break,
             Err(fs::TryLockError::WouldBlock) => {
                 ensure!(
-                    !worker::cancelled() && start.elapsed() < Duration::from_secs(10),
+                    !worker::cancelled() && start.elapsed() < Duration::from_secs(60),
                     "could not acquire queue lock"
                 );
                 thread::sleep(Duration::from_millis(15));
@@ -149,6 +164,9 @@ pub fn edit<T>(dir: &Path, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T>
     if s.free.as_ref().is_some_and(|(_, end)| *end <= at) {
         s.free = None
     }
+    s.down.retain(|_, until| *until > at);
+    s.rows
+        .retain(|_, row| at.saturating_sub(row.ended) < ROW_GAP);
     let mut dead = Vec::new();
     for j in &s.jobs {
         let path = live(dir, &j.id);
@@ -305,6 +323,9 @@ impl Drop for Lease<'_> {
             return;
         }
         let _ = edit(self.dir, |s| {
+            if let Some(i) = s.jobs.iter().position(|j| j.id == self.id) {
+                s.vacate(i);
+            }
             s.jobs.retain(|j| j.id != self.id);
             Ok(())
         });
@@ -337,6 +358,42 @@ impl State {
         eprintln!("cfleet: the owner allows this job on {name}");
         Ok(())
     }
+    /// The job leaves its machine. Which one that was.
+    pub fn vacate(&mut self, i: usize) -> Option<String> {
+        let job = &mut self.jobs[i];
+        let name = job.machine.take()?;
+        let started = job.started.take();
+        if job.alone
+            && !job.quick
+            && let Some(started) = started
+        {
+            let row = self.rows.entry(name.clone()).or_default();
+            row.ended = now();
+            row.spent += row.ended.saturating_sub(started);
+        }
+        Some(name)
+    }
+    /// The exclusive job that follows directly on the one that just ended here.
+    fn next_in_row(&self, name: &str) -> Option<&Job> {
+        let row = self.rows.get(name)?;
+        if row.spent >= ROW || now().saturating_sub(row.ended) >= ROW_GAP {
+            return None;
+        }
+        let waits = |o: &&Job| {
+            o.machine.is_none()
+                && !o.quick
+                && !self.blocked(o, name)
+                && self.preferred(o).iter().any(|n| n == name)
+        };
+        if self.jobs.iter().filter(waits).any(|o| o.owner) {
+            return None;
+        }
+        self.jobs
+            .iter()
+            .filter(waits)
+            .filter(|o| o.alone)
+            .min_by_key(|o| (o.queued, &o.id))
+    }
     pub fn blocked(&self, job: &Job, name: &str) -> bool {
         !job.quick && self.mine.contains_key(name) && job.grant.as_deref() != Some(name)
     }
@@ -357,6 +414,10 @@ impl State {
         };
         if names.iter().any(|n| !avoided(n) && !self.blocked(j, n)) {
             names.retain(|n| !avoided(n))
+        }
+        let down = |n: &String| self.down.get(n).is_some_and(|until| *until > at);
+        if names.iter().any(|n| !down(n) && !self.blocked(j, n)) {
+            names.retain(|n| !down(n))
         }
         names.sort_by_key(|n| !self.free.as_ref().is_some_and(|(k, _)| k == n));
         names.sort_by_key(|n| j.grant.as_ref() != Some(n));
@@ -450,7 +511,11 @@ impl State {
         if !fits(j) {
             return None;
         }
-        if j.reserved.as_deref() != Some(name) {
+        let next = self.next_in_row(name);
+        if next.is_some_and(|o| o.id != j.id) {
+            return None;
+        }
+        if next.is_none() && j.reserved.as_deref() != Some(name) {
             for ahead in self.jobs.iter().filter(|o| {
                 o.machine.is_none()
                     && !o.quick
@@ -482,8 +547,8 @@ impl State {
                             .and_then(|e| e.usual_ms)
                             .is_some_and(|duration| {
                                 duration <= left
-                                    || duration <= 30000
-                                        && time.saturating_sub(ahead.queued) < 60000
+                                    || duration <= 60_000
+                                        && time.saturating_sub(ahead.queued) < 120_000
                             })
                     {
                         continue;
@@ -504,7 +569,7 @@ impl State {
                 }
                 if fits(ahead)
                     || m.limits.cores.is_none()
-                    || time.saturating_sub(ahead.queued) > 60000
+                    || time.saturating_sub(ahead.queued) > 300_000
                 {
                     return None;
                 }
@@ -534,6 +599,9 @@ impl State {
         job.threads = n;
         job.started = Some(now());
         job.attempt += 1;
+        if !job.alone && !job.quick {
+            self.rows.remove(job.machine.as_ref().unwrap());
+        }
         self.jobs[i] = job.clone();
         Some(job)
     }

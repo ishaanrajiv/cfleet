@@ -226,6 +226,7 @@ impl Policy {
 pub struct Monitor {
     policy: Policy,
     next: Instant,
+    observe: Instant,
     rules: PathBuf,
     began: Instant,
     pub reading: Reading,
@@ -248,6 +249,7 @@ impl Monitor {
         Ok(Self {
             policy: policy.clone(),
             next: Instant::now(),
+            observe: Instant::now(),
             rules,
             began: Instant::now(),
             reading: Reading::default(),
@@ -261,7 +263,13 @@ impl Monitor {
     }
     pub fn update(&mut self, running: bool) -> &Decision {
         if Instant::now() >= self.next {
-            self.reading = Reading::observe(&self.policy.limits);
+            // On macOS a reading starts several processes. Beside a running job
+            // every three seconds is enough; the project's rule is asked each time.
+            if Instant::now() >= self.observe {
+                self.reading = Reading::observe(&self.policy.limits);
+                self.observe = Instant::now() + Duration::from_secs(if running { 3 } else { 0 });
+            }
+            self.reading.playing = false;
             if !self.policy.quick {
                 for file in fs::read_dir(&self.rules).into_iter().flatten().flatten() {
                     if file.file_name().as_encoded_bytes().starts_with(b".") {

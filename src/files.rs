@@ -1,3 +1,4 @@
+use crate::store::Store;
 use crate::*;
 use sha2::{Digest, Sha256};
 use std::{os::unix::fs::PermissionsExt, process::Stdio};
@@ -99,34 +100,52 @@ fn exclude_private(c: &mut Command) {
         c.arg(format!("--exclude=*{}", insensitive(ext)));
     }
 }
-fn allowed(e: &walkdir::DirEntry, p: &Project, base: &Path) -> bool {
-    if e.depth() == 0 {
-        return true;
-    }
-    let Some(n) = e.file_name().to_str() else {
+// Folders that hold what a build made, wherever they are in the tree.
+const MADE: &[&str] = &[
+    ".build",
+    "build",
+    "out",
+    "__pycache__",
+    ".swiftpm",
+    ".cfleet",
+];
+// Whether an input may be sent. `made`: a target folder that Cargo made, rather
+// than a source folder of that name.
+fn permitted(rel: &Path, is_dir: bool, p: &Project, made: impl Fn() -> bool) -> bool {
+    let Some(n) = rel.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    let rel = e.path().strip_prefix(base).unwrap();
     if n == ".git"
-        || (e.file_type().is_dir()
-            && matches!(
-                n,
-                ".build" | "build" | "out" | "target" | "__pycache__" | ".swiftpm" | ".cfleet"
-            ))
+        || (is_dir
+            && (MADE.contains(&n) || n == "target" && (rel.components().count() == 1 || made())))
     {
         return false;
     }
-    if secret(n) {
-        eprintln!("cfleet: excluded private path {:?}", rel);
+    if secret(n) && !p.allow_private.iter().any(|a| rel.starts_with(a)) {
+        eprintln!("cfleet: excluded private path {rel:?}. List it in allow_private to send it");
         return false;
     }
-    !p.skip.iter().any(|s| rel.starts_with(s))
+    !p.skip.iter().any(|s| rel.starts_with(s.trim_matches('/')))
 }
-fn copy_tree(from: &Path, to: &Path, p: &Project, paths: Option<&[String]>) -> Result<()> {
+fn copy_tree(
+    from: &Path,
+    to: &Path,
+    p: &Project,
+    paths: Option<&[String]>,
+    store: &mut Store,
+) -> Result<()> {
     for item in WalkDir::new(from)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| allowed(e, p, from))
+        .filter_entry(|e| {
+            e.depth() == 0
+                || permitted(
+                    e.path().strip_prefix(from).unwrap(),
+                    e.file_type().is_dir(),
+                    p,
+                    || e.path().join("CACHEDIR.TAG").exists(),
+                )
+        })
     {
         let e = item?;
         let rel = e.path().strip_prefix(from)?;
@@ -136,20 +155,132 @@ fn copy_tree(from: &Path, to: &Path, p: &Project, paths: Option<&[String]>) -> R
         let target = to.join(rel);
         if e.file_type().is_dir() {
             mkdir(&target)?;
+        } else if e.file_type().is_file() {
+            mkdir(target.parent().unwrap())?;
+            let id = store.working(rel, e.path())?;
+            store.place(&id, rel, &target)?;
+        } else if e.file_type().is_symlink() {
+            place_link(rel, &fs::read_link(e.path())?, &target, store)?;
+        }
+    }
+    Ok(())
+}
+fn place_link(rel: &Path, link: &Path, target: &Path, store: &mut Store) -> Result<()> {
+    ensure!(
+        safe_link(rel, link),
+        "link leaves project: {}",
+        rel.display()
+    );
+    mkdir(target.parent().unwrap())?;
+    std::os::unix::fs::symlink(link, target)?;
+    store.files.insert(rel.to_owned(), format!("link:{link:?}"));
+    Ok(())
+}
+// The last commit, from a private index: it includes paths marked
+// export-ignore and neither reads nor replaces the user's index. Only files
+// that the store doesn't have yet are extracted.
+fn copy_head(root: &Path, scratch: &Path, to: &Path, p: &Project, store: &mut Store) -> Result<()> {
+    let index = scratch.join("index");
+    let git = || {
+        let mut c = Command::new("git");
+        c.current_dir(root).env("GIT_INDEX_FILE", &index);
+        c
+    };
+    let prefix = git().args(["rev-parse", "--show-prefix"]).output()?;
+    ensure!(prefix.status.success(), "cannot locate project in Git");
+    let tree = format!(
+        "HEAD:{}",
+        String::from_utf8(prefix.stdout)?.trim_end_matches(['/', '\n'])
+    );
+    ensure!(
+        git().arg("read-tree").arg(tree).status()?.success(),
+        "cannot read HEAD"
+    );
+    // The index starts at the project. Read it from the top of the repository,
+    // where Git doesn't narrow it to the current folder.
+    use std::os::unix::ffi::OsStrExt;
+    let top = git().args(["rev-parse", "--show-toplevel"]).output()?;
+    ensure!(top.status.success(), "cannot locate the repository");
+    let top = PathBuf::from(std::ffi::OsStr::from_bytes(top.stdout.trim_ascii_end()));
+    let listed = git().current_dir(&top).args(["ls-files", "-sz"]).output()?;
+    ensure!(listed.status.success(), "cannot list HEAD");
+    let mut entries = vec![];
+    // Attributes decide how Git writes a file, so they are part of its version.
+    let mut attributes = String::new();
+    for row in listed.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let tab = row.iter().position(|b| *b == b'\t').context("git index")?;
+        let mut meta = std::str::from_utf8(&row[..tab])?.split(' ');
+        let (mode, oid) = (meta.next().context("mode")?, meta.next().context("id")?);
+        let rel = PathBuf::from(std::ffi::OsStr::from_bytes(&row[tab + 1..]));
+        if rel.file_name().is_some_and(|n| n == ".gitattributes") {
+            attributes.push_str(oid)
+        }
+        // A submodule has no content of its own here.
+        if mode != "160000" {
+            entries.push((rel, mode.to_owned(), oid.to_owned()))
+        }
+    }
+    let attributes = hash(attributes.as_bytes());
+    let mut verdicts = Map::<PathBuf, bool>::new();
+    entries.retain(|(rel, _, _)| {
+        let mut parts = rel.ancestors().collect::<Vec<_>>();
+        parts.pop(); // the empty root
+        parts.into_iter().rev().all(|part| {
+            *verdicts
+                .entry(part.to_owned())
+                .or_insert_with(|| permitted(part, part != rel, p, || false))
+        })
+    });
+    let stamp = |mode: &str, oid: &str| format!("{mode}:{oid}:{attributes}");
+    let key = |rel: &Path| format!("c:{}", rel.display());
+    let missing: Vec<_> = entries
+        .iter()
+        .filter(|(rel, mode, oid)| store.known(&key(rel), &stamp(mode, oid)).is_none())
+        .map(|e| e.0.clone())
+        .collect();
+    let extracted = scratch.join("head");
+    mkdir(&extracted)?;
+    if !missing.is_empty() {
+        let list = scratch.join("missing");
+        let mut names = vec![];
+        for rel in &missing {
+            names.extend_from_slice(rel.as_os_str().as_bytes());
+            names.push(0)
+        }
+        fs::write(&list, names)?;
+        ensure!(
+            git()
+                .current_dir(&top)
+                .args([
+                    "checkout-index",
+                    "-z",
+                    "--stdin",
+                    "--ignore-skip-worktree-bits"
+                ])
+                .arg(format!("--prefix={}/", extracted.display()))
+                .stdin(fs::File::open(list)?)
+                .status()?
+                .success(),
+            "cannot extract HEAD"
+        );
+    }
+    for (rel, mode, oid) in &entries {
+        let from = extracted.join(rel);
+        let target = to.join(rel);
+        if mode == "120000" {
+            place_link(rel, &fs::read_link(from)?, &target, store)?;
             continue;
         }
+        let id = match store.known(&key(rel), &stamp(mode, oid)) {
+            Some(id) => id,
+            None => {
+                let id = store.add(&from)?;
+                store.remember(key(rel), stamp(mode, oid), &id);
+                id
+            }
+        };
         mkdir(target.parent().unwrap())?;
-        if e.file_type().is_file() {
-            fs::copy(e.path(), target)?;
-        } else if e.file_type().is_symlink() {
-            let link = fs::read_link(e.path())?;
-            ensure!(
-                safe_link(rel, &link),
-                "link leaves project: {}",
-                rel.display()
-            );
-            std::os::unix::fs::symlink(link, target)?;
-        }
+        store.place(&id, rel, &target)?;
     }
     Ok(())
 }
@@ -166,7 +297,15 @@ fn safe_link(rel: &Path, link: &Path) -> bool {
     }
     true
 }
-pub fn snapshot(root: &Path, p: &Project, lane: &str, also: &[String], dest: &Path) -> Result<()> {
+/// Lays out a lane's inputs in a new folder. Returns what each path holds.
+pub fn snapshot(
+    home: &Path,
+    root: &Path,
+    p: &Project,
+    lane: &str,
+    also: &[String],
+    dest: &Path,
+) -> Result<Map<PathBuf, String>> {
     valid(lane)?;
     let parent = dest
         .parent()
@@ -175,6 +314,7 @@ pub fn snapshot(root: &Path, p: &Project, lane: &str, also: &[String], dest: &Pa
         .canonicalize()?;
     ensure!(!parent.starts_with(root), "stage outside the source tree");
     ensure!(!dest.try_exists()?, "destination must be new");
+    let mut store = Store::open(home, root, parent.starts_with(home.canonicalize()?))?;
     let tmp = tempfile::tempdir_in(&parent)?;
     if let Some(paths) = p.lanes.get(lane) {
         // A declared empty lane always means HEAD, even with --also.
@@ -189,88 +329,108 @@ pub fn snapshot(root: &Path, p: &Project, lane: &str, also: &[String], dest: &Pa
                 "invalid lane path {path:?}"
             );
         }
-        let git = tempfile::tempdir_in(&parent)?;
-        // A private index includes paths marked export-ignore without
-        // reading or replacing the user's index. Restrict it to the project.
-        let index = tempfile::tempdir_in(&parent)?;
-        let run_git = || {
-            let mut c = Command::new("git");
-            c.current_dir(root)
-                .env("GIT_INDEX_FILE", index.path().join("index"));
-            c
-        };
-        let prefix = run_git().args(["rev-parse", "--show-prefix"]).output()?;
-        ensure!(prefix.status.success(), "cannot locate project in Git");
-        let tree = format!(
-            "HEAD:{}",
-            String::from_utf8(prefix.stdout)?.trim_end_matches(['/', '\n'])
-        );
-        ensure!(
-            run_git().arg("read-tree").arg(tree).status()?.success(),
-            "cannot read HEAD"
-        );
-        ensure!(
-            run_git()
-                .args(["checkout-index", "--all", "--ignore-skip-worktree-bits"])
-                .arg(format!("--prefix={}/", git.path().display()))
-                .status()?
-                .success(),
-            "cannot extract HEAD"
-        );
+        let scratch = tempfile::tempdir_in(home)?;
+        let scratch = scratch.path().canonicalize()?;
         let mut base = Project {
             skip: p.skip.clone(),
+            allow_private: p.allow_private.clone(),
             ..Default::default()
         };
         base.skip.extend(own.iter().cloned());
-        copy_tree(git.path(), tmp.path(), &base, None)?;
+        copy_head(root, &scratch, tmp.path(), &base, &mut store)?;
         // Do not overlay a working file through a symlink from the commit.
         for name in &own {
             for a in Path::new(name).ancestors().skip(1) {
                 ensure!(!tmp.path().join(a).is_symlink(), "linked lane ancestor")
             }
         }
-        copy_tree(root, tmp.path(), &Project::default(), Some(&own))?;
+        let working = Project {
+            allow_private: p.allow_private.clone(),
+            ..Default::default()
+        };
+        copy_tree(root, tmp.path(), &working, Some(&own), &mut store)?;
     } else {
-        copy_tree(root, tmp.path(), p, None)?
+        copy_tree(root, tmp.path(), p, None, &mut store)?
     }
-    for entry in WalkDir::new(tmp.path()) {
-        let e = entry?;
-        if e.file_type().is_file() {
-            let hex = digest(e.path())?;
-            // Identical source files keep the same mtime across checkouts.
-            // rsync still verifies contents rather than trusting mtimes.
-            let seconds = 1_500_000_000 + u64::from_str_radix(&hex[..12], 16)? % 200_000_000;
-            fs::File::open(e.path())?.set_modified(UNIX_EPOCH + Duration::from_secs(seconds))?;
-        }
-    }
+    let files = store.finish()?;
     fs::rename(tmp.path(), dest)?;
-    Ok(())
+    Ok(files)
 }
-pub const SSH: &str =
+const SSH: &str =
     "ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=3";
-pub fn ssh(host: &str) -> Command {
+// A job makes about eight short calls. They share one connection, which the
+// first call opens and which closes a minute after the last. The command itself
+// has its own, so ending a transfer can't take it down.
+fn socket(host: &str) -> Option<String> {
+    let path = home()
+        .ok()?
+        .join(format!("cm-{}", &hash(host.as_bytes())[..12]));
+    let path = path.to_str()?;
+    // The system limits a socket's path, and ssh adds 17 characters to it.
+    // rsync splits its remote shell at spaces, and ssh expands % and ~.
+    (path.len() <= 84
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)))
+    .then(|| path.to_owned())
+}
+fn shared(host: &str) -> String {
+    match socket(host) {
+        Some(path) => format!("{SSH} -o ControlMaster=no -o ControlPath={path}"),
+        None => SSH.into(),
+    }
+}
+fn ssh_with(options: &str, host: &str) -> Command {
     let mut c = Command::new("ssh");
     c.stdin(Stdio::null())
-        .args(SSH.split_whitespace().skip(1))
+        .args(options.split(' ').skip(1))
         .arg(host);
     c
 }
-pub fn sync(from: &str, to: &str, mirror: Option<&str>) -> Result<u64> {
+pub fn ssh(host: &str) -> Command {
+    ssh_with(&shared(host), host)
+}
+/// Opens the shared connection if there is none.
+pub fn ssh_open(host: &str) -> Command {
+    match socket(host) {
+        Some(path) => ssh_with(
+            &format!("{SSH} -o ControlMaster=auto -o ControlPersist=60 -o ControlPath={path}"),
+            host,
+        ),
+        None => ssh(host),
+    }
+}
+pub fn ssh_alone(host: &str) -> Command {
+    ssh_with(
+        &format!("{SSH} -o ControlMaster=no -o ControlPath=none"),
+        host,
+    )
+}
+fn rsync() -> Result<Command> {
     let mut c = Command::new("rsync");
-    c.args(["-rlptc", "--safe-links", "--timeout=45", "-e", SSH]);
+    c.env("PATH", worker::tool_path()?);
+    Ok(c)
+}
+// macOS has an rsync of its own, without the options used here.
+const REMOTE_RSYNC: &str = "PATH=/opt/homebrew/bin:/usr/local/bin:$PATH rsync";
+
+/// `host`: the machine at the other end, if there is one. `mirror`: the last
+/// inputs of this lane there, whose unchanged files are linked, not sent.
+pub fn sync(host: Option<&str>, from: &str, to: &str, mirror: Option<&str>) -> Result<u64> {
+    let mut c = rsync()?;
+    c.args(["-rlpt", "--safe-links", "--timeout=45"]);
+    if let Some(host) = host {
+        c.arg("-z")
+            .arg("-e")
+            .arg(shared(host))
+            .arg(format!("--rsync-path={REMOTE_RSYNC}"));
+    }
     if let Some(id) = mirror {
         valid(id)?;
-        // Only use a previous mirror as a basis for matching bytes. Never
-        // write into it while the previous holder may still be active.
+        // Never write into the mirror itself: a previous holder may still be
+        // active. A file's date comes from its content, so size and date tell.
         c.arg("--stats")
-            .arg(format!("--copy-dest=../../mirrors/{id}"));
-        c.args([
-            "--delete",
-            "--exclude=/.build/",
-            "--exclude=/target/",
-            "--exclude=/build/",
-            "--exclude=/out/",
-        ]);
+            .arg(format!("--link-dest=../../mirrors/{id}"));
     }
     c.arg("--").arg(from).arg(to);
     transfer::run(&c)
@@ -316,6 +476,7 @@ impl Receipt {
         let temp = tempfile::tempdir_in(home)?;
         let base = if let Some(host) = &m.ssh {
             sync(
+                Some(host),
                 &format!("{host}:.cache/cfleet/results/{}/", self.key),
                 temp.path().to_str().context("path")?,
                 None,
@@ -445,17 +606,50 @@ pub fn seed(mirrors: &Path, dir: &Path, prefix: &str, seed: &str) -> Result<()> 
     }
     Ok(())
 }
-pub fn apply(from: &Path, to: &Path, seed: Option<&str>) -> Result<()> {
-    let mut c = Command::new("rsync");
-    c.args([
-        "-rlptc",
-        "--safe-links",
-        "--delete",
-        "--exclude=/.build/",
-        "--exclude=/target/",
-        "--exclude=/build/",
-        "--exclude=/out/",
-    ]);
+/// Makes the mirror match the inputs. `keep`: paths of the project that are never
+/// sent, so what the machine has there is its own.
+pub fn apply(from: &Path, to: &Path, seed: Option<&str>, keep: &[String]) -> Result<()> {
+    // Unchanged inputs share their bytes with the mirror. Had a lost job
+    // written to one in place meanwhile, its date would no longer be a stamp.
+    for item in WalkDir::new(from) {
+        let e = item?;
+        if e.file_type().is_file() {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(
+                (1_500_000_000..1_700_000_000).contains(&e.metadata()?.mtime()),
+                "{} changed during the transfer",
+                e.path().strip_prefix(from)?.display()
+            );
+        }
+    }
+    let mut c = rsync()?;
+    c.args(["-rlpt", "--safe-links", "--delete"]);
+    // "P" keeps a folder from being deleted, wherever it is, and hides nothing.
+    for name in MADE {
+        c.arg(format!("--filter=P {name}/***"));
+    }
+    c.arg("--filter=P /target/***");
+    let plain = |s: &str| !s.is_empty() && !s.contains(['*', '?', '[', '\n', '\\']);
+    for item in WalkDir::new(to).into_iter().filter_entry(|e| {
+        e.file_type().is_dir()
+            && (e.depth() == 0 || !MADE.iter().any(|n| e.file_name().to_str() == Some(n)))
+    }) {
+        let e = item?;
+        if e.file_name() == "target" && e.path().join("CACHEDIR.TAG").exists() {
+            let rel = e.path().strip_prefix(to)?.to_string_lossy();
+            if plain(&rel) {
+                c.arg(format!("--filter=P /{rel}/***"));
+            }
+        }
+    }
+    for path in keep
+        .iter()
+        .map(|s| s.trim_matches('/'))
+        .filter(|s| plain(s))
+    {
+        c.arg(format!("--filter=P /{path}"))
+            .arg(format!("--filter=P /{path}/***"));
+    }
     if let Some(s) = seed {
         safe_folder(s)?;
         c.arg(format!("--filter=P /{s}/***"));
@@ -469,6 +663,25 @@ pub fn apply(from: &Path, to: &Path, seed: Option<&str>) -> Result<()> {
         "mirror update failed"
     );
     Ok(())
+}
+
+/// What callers that are gone left behind: uploads of a day ago, results of a week ago.
+pub fn sweep(base: &Path) {
+    for (name, days) in [("incoming", 1), ("results", 7)] {
+        for e in fs::read_dir(base.join(name))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() > days * 86400));
+            if old && e.file_type().is_ok_and(|t| t.is_dir()) {
+                let _ = fs::remove_dir_all(e.path());
+            }
+        }
+    }
 }
 
 // Only private mirrors with a usage marker are eligible. Never evict receipts,
@@ -557,15 +770,20 @@ pub fn assets(home: &Path, p: &Project, m: &Machine, receive: bool) -> Result<()
         mkdir(&local)?;
         let here = format!("{}/", local.display());
         let there = format!("{host}:{relative}/");
-        let mut c = Command::new("rsync");
-        c.args(["-rt", "--timeout=45", "--ignore-existing", "-e", SSH]);
+        let mut c = rsync()?;
+        c.args(["-rt", "--timeout=45", "--ignore-existing", "-e"])
+            .arg(shared(host));
         exclude_private(&mut c);
         if receive {
-            c.arg(there).arg(here);
+            c.arg(format!("--rsync-path={REMOTE_RSYNC}"))
+                .arg(there)
+                .arg(here);
         } else {
-            c.arg(format!("--rsync-path=mkdir -p ./{relative} && rsync"))
-                .arg(here)
-                .arg(there);
+            c.arg(format!(
+                "--rsync-path=mkdir -p ./{relative} && {REMOTE_RSYNC}"
+            ))
+            .arg(here)
+            .arg(there);
         }
         transfer::run(&c)?;
     }

@@ -91,7 +91,7 @@ impl Guard {
 pub struct Handoff {
     pending: Option<(String, Receiver<Result<Guard>>)>,
     held: Option<Guard>,
-    pub warned: bool,
+    pub warned: u64,
 }
 impl Handoff {
     pub fn check(

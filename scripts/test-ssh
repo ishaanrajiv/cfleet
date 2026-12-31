@@ -47,6 +47,7 @@ SCRIPT
 cat > "$lab/proxy" <<SCRIPT
 #!/bin/sh
 trap '' HUP
+echo x >> "$lab/connections"
 "$daemon" -i -e -f "$lab/server"
 exit \$?
 SCRIPT
@@ -89,4 +90,8 @@ while IFS= read -r lane; do
   "$bin" run "$lane" --lid-ok --on remote --why integration 'echo ok > out/marker'
 done < "$lab/lanes"
 for lane in one two three; do test -f "out/$lane/marker"; done
-echo "OpenSSH round trip and caller stdin passed"
+# Four jobs, each with a connection for its command. All other calls share one.
+n=$(wc -l < "$lab/connections")
+test "$n" -le 6 || { echo "expected shared connections, saw $n" >&2; exit 1; }
+"$lab/bin/ssh" -o ControlPath="$(ls -d "$lab"/state/cm-*)" -O exit fixture 2> /dev/null
+echo "OpenSSH round trip and caller stdin passed over $n connections"

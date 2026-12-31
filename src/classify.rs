@@ -93,6 +93,19 @@ pub fn compile_only(s: &str) -> bool {
     }
     build
 }
+/// Work that must not pass as a quick look, which takes no slot and goes on
+/// while the owner has the machine.
+pub fn heavy(s: &str) -> bool {
+    use std::sync::LazyLock;
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"\b(swift|cargo|go|dotnet) +(build|test|run|bench)\b|\bswiftc\b|\bxcodebuild\b",
+            r"|\b[Bb]lender\b|\bffmpeg\b|\.build/|(^|[;&|(] *)(make|ninja|bazel|gradle|\./gradlew)( |$)"
+        ))
+        .unwrap()
+    });
+    RE.is_match(s)
+}
 #[cfg(test)]
 mod tests {
     #[test]
@@ -112,6 +125,20 @@ mod tests {
             "swift build | grep 'open",
         ] {
             assert!(!super::compile_only(text), "{text}");
+        }
+    }
+    #[test]
+    fn quick_looks_are_not_builds() {
+        for text in ["cargo test", "cd x && make -j4", "nice swift build", "make"] {
+            assert!(super::heavy(text), "{text}");
+        }
+        for text in [
+            "tail -n 20 out/make.log",
+            "ls target",
+            "grep cargo log",
+            "cat Makefile",
+        ] {
+            assert!(!super::heavy(text), "{text}");
         }
     }
 }

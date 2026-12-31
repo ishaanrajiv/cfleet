@@ -6,7 +6,7 @@ V1 targets Linux and macOS with one-shot SSH workers. The host suite is the deve
 
 Run `scripts/test` from this repository. It needs stable Rust with rustfmt and Clippy, Git, tar, rsync 3 and a SHA-256 utility. Cargo can use cached crates with `CARGO_NET_OFFLINE=true`. No existing inventory or SSH account is read by the fixtures.
 
-The Linux x86-64 run on 2026-12-31 passed 7 unit tests and 68 CLI tests with no skips. A separate run of `scripts/test-ssh` verified result collection and preservation of stdin across three successive lanes using a local OpenSSH client, one-shot sshd, disposable keys and rsync. No connection to an external machine was made.
+The Linux x86-64 run on 2026-12-31 passed 8 unit tests and 79 CLI tests with no skips. A separate run of `scripts/test-ssh` verified result collection, preservation of stdin across three successive lanes and connection sharing using a local OpenSSH client, one-shot sshd, disposable keys and rsync. No connection to an external machine was made.
 
 | Area | Host evidence |
 | --- | --- |
@@ -48,7 +48,32 @@ The independent review of the first candidate found six high-priority failures. 
 | Missing snapshot inputs | Tests cover scripts named build, export-ignore attributes, explicit lane paths within skipped directories and credential exclusion diagnostics. |
 | SSH cleanup consumed piped input | The real OpenSSH test processes every line in a three-lane input stream. |
 
-Additional checks cover deadline units, nonoverlapping CPU allocation, measured load, worker-wide pause rules before input transfer, concurrent output collection, directory aliases, an offline queue and multiple command arguments. A readiness check is advisory. Resource conditions can still change during a transfer. The new watchdog covers processes in the command group. A program that creates an independent session can escape group cleanup. The macOS driver counter, taskpolicy clamp and keep-awake process still need native verification. No independent re-review of these fixes has been performed.
+Additional checks cover deadline units, nonoverlapping CPU allocation, measured load, worker-wide pause rules before input transfer, concurrent output collection, directory aliases, an offline queue and multiple command arguments. A readiness check is advisory. Resource conditions can still change during a transfer. The macOS driver counter, taskpolicy clamp and keep-awake process still need native verification.
+
+## Second review
+
+A second review compared both implementations in full, and reproduced the main suspects against the previous build before changing it.
+
+| Failure | Now |
+| --- | --- |
+| A child in its own process group, such as anything under `timeout`, kept running after cancellation, an owner stop or the worker's death | A command owns a session. Its descendants, group and session are ended together, also by the watchdog. A daemon that detaches into a session of its own and loses its parent can still escape, as in the reference. |
+| `here` hung when its command read a terminal | The session has no background process group, so reads work. |
+| A committed source folder named `target` was silently left out | Only a root `target` and folders that carry Cargo's cache tag are. |
+| Nested caches such as `ios/build` were deleted before every run, so builds there were never warm | Build folders at any depth, and skipped paths, survive on the worker. |
+| Every job read, hashed and copied the whole tree several times | Inputs are stored by content and linked. A repeat run with 4,000 unchanged files (200 MB) went from about 2.7 s to 1.3 s of overhead. The reference takes about 0.3 s to stage and compare the same tree. |
+| Each job opened about eight SSH connections | Short calls share one. |
+| Waiting jobs failed after 10 seconds of lock contention | Waiters read the published state and lock only for a turn. 40 waiters finished with status under half a second. |
+| A worker that was shut down reported its signal as the command's result | It counts as a lost connection. |
+| An unreachable coordinator could give exit 1 rather than 75 | The race in the first write is gone. |
+| Also missing: rows of exclusive jobs, shared memory of an unreachable worker, builds refused as `--quick`, tools first in the worker's PATH, repeated long-run warnings, cleanup of abandoned uploads | Added. |
+
+## Intended differences from the reference
+
+- Files with private-looking names stay out on every machine, not only on those marked for it. `allow_private` sends one.
+- `here` refuses to run when the queue is unusable. The reference runs on four threads after 30 seconds.
+- Status, ledger and prediction JSON use other field names and explicit units.
+- `--prefer-away` exists as `--away` on `run` and `mac` only.
+- History, reservations, queues and mirrors start empty. Estimates are unknown until jobs have run.
 
 ## Migration boundaries
 
@@ -61,10 +86,14 @@ Additional checks cover deadline units, nonoverlapping CPU allocation, measured 
 ## Before publication
 
 - [x] Review the first candidate and add regression coverage for the high-priority failures.
-- [ ] Independently verify the fixes and complete native release qualification.
-- [ ] Choose a project license, audit dependency licenses, check package and command names, and add the license text.
-- [ ] Verify private vulnerability reporting, scan the candidate history and release artifacts, and review the example configuration.
-- [ ] Build matching coordinator and worker artifacts, verify checksums and test clean installation, upgrade and rollback.
+- [x] Independently verify the fixes of the first review, and fix what that found.
+- [x] Audit dependency licenses. All 65 locked packages are available under MIT, Apache-2.0 or Unlicense terms, one with Unicode-3.0 data.
+- [x] Check names. `cfleet` and `compute-fleet` were unregistered on crates.io, PyPI, npm and Homebrew on 2026-12-31. Another small project has a command called `cfleet`.
+- [x] Build a Linux x86-64 archive with `scripts/package`, verify its checksum and test installation, upgrade and rollback from it.
+- [ ] Qualify on real Macs: rsync 3 over SSH, sleep and power, graphics counters, taskpolicy and keep-awake.
+- [ ] Choose a project license and add its text. `scripts/package` refuses a release without it.
+- [ ] Turn on private vulnerability reporting when the repository becomes public, scan the candidate history and release artifacts, and review the example configuration.
+- [ ] Build and test the macOS and Linux Arm64 archives.
 - [ ] Obtain explicit approval for visibility changes and separately for any deployment or migration.
 
 ## V2

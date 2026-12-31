@@ -21,9 +21,11 @@ mod history;
 mod install;
 mod lifetime;
 mod limits;
+mod process;
 mod queue;
 mod report;
 mod run;
+mod store;
 mod ticket;
 mod transfer;
 mod worker;
@@ -141,6 +143,8 @@ enum Action {
     Check,
     #[command(hide = true, name = "__ticket")]
     Ticket,
+    #[command(hide = true, name = "__reap")]
+    Reap { leader: i32 },
     #[command(hide = true, name = "__reserve")]
     Reserve,
     #[command(hide = true, name = "__transfer")]
@@ -368,6 +372,10 @@ fn entry() -> Result<i32> {
     if matches!(action, Action::Check) {
         return handoff::check_worker();
     }
+    if let Action::Reap { leader } = action {
+        process::reap(leader);
+        return Ok(0);
+    }
     if matches!(action, Action::Reserve) {
         return handoff::serve();
     }
@@ -506,14 +514,14 @@ fn entry() -> Result<i32> {
                     !home.canonicalize()?.starts_with(&root),
                     "CFLEET_HOME must be outside the project"
                 );
-                files::snapshot(&root, &p, "stage", &also, &dest)?
+                files::snapshot(&home, &root, &p, "stage", &also, &dest)?;
             } else {
                 let (root, p) = Project::load(None)?;
                 ensure!(
                     !home.canonicalize()?.starts_with(&root),
                     "CFLEET_HOME must be outside the project"
                 );
-                files::snapshot(&root, &p, &lane, &also, &dest)?
+                files::snapshot(&home, &root, &p, &lane, &also, &dest)?;
             }
         }
         Action::Fetch { lane } => {

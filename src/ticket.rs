@@ -106,7 +106,7 @@ pub struct Ticket {
 }
 impl Ticket {
     pub fn acquire(host: &str, job: &mut Job) -> Result<Option<Self>> {
-        let mut child = files::ssh(host)
+        let mut child = files::ssh_alone(host)
             .arg("exec .local/bin/cfleet __ticket")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -134,11 +134,12 @@ impl Ticket {
                 },
             ),
         };
-        writeln!(
+        // ssh may have given up already. How it ended says why, below.
+        let _ = writeln!(
             session.child.stdin.as_mut().unwrap(),
             "{}",
             serde_json::to_string(&job)?
-        )?;
+        );
         while session.latest.1.threads == 0 {
             if worker::cancelled() {
                 return Ok(None);

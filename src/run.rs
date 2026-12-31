@@ -2,16 +2,26 @@ use crate::*;
 use worker::{End, Pulse, Request};
 fn wait(lease: &Lease, pool: &Pool) -> Result<Option<Job>> {
     let mut backoff = 70u64;
+    let mut last = std::time::Instant::now() - Duration::from_secs(2);
     let mut report = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         if worker::cancelled() {
             return Ok(None);
         }
-        if let Some(j) = lease.change(|s, i| Ok(s.admit(pool, i)))? {
-            return Ok(Some(j));
+        // Many wait and few start. Look at the published state first and take
+        // the lock only for a turn, or now and then to clear away dead callers.
+        let turn = last.elapsed().as_secs() >= 2
+            || lease.observe(|s, i| {
+                Ok(s.jobs[i].reserved.is_some() || s.choose(pool, &s.jobs[i]).is_some())
+            })?;
+        if turn {
+            if let Some(j) = lease.change(|s, i| Ok(s.admit(pool, i)))? {
+                return Ok(Some(j));
+            }
+            last = std::time::Instant::now();
         }
         if std::time::Instant::now() >= report {
-            let reasons = lease.change(|s, i| {
+            let reasons = lease.observe(|s, i| {
                 let job = &s.jobs[i];
                 Ok(job
                     .eligible
@@ -67,11 +77,13 @@ fn pulse(
                     && (o.started, &o.id) < (j.started, &j.id)
             })
             .count() as u32;
-        if ran >= 600_000 && !handoff.warned {
-            handoff.warned = true;
+        if ran / 600_000 > handoff.warned {
+            handoff.warned = ran / 600_000;
             eprintln!(
-                "cfleet: {}/{} has run for ten minutes on {name}",
-                j.project, j.lane
+                "cfleet: {}/{} has run for {} minutes on {name}, in a place others may wait for",
+                j.project,
+                j.lane,
+                ran / 60_000
             );
             if let Some((other, _)) = s.choose(pool, j)
                 && let Some(faster) = j.estimates.get(&other).and_then(|e| e.usual_ms)
@@ -108,6 +120,15 @@ fn pulse(
     }
     Ok(pulse)
 }
+fn quick(asked: bool, command: &str) -> bool {
+    let heavy = asked && classify::heavy(command);
+    if heavy {
+        eprintln!(
+            "cfleet: that builds, tests or draws, so it takes a turn and a slot like any other job"
+        );
+    }
+    asked && !heavy
+}
 pub fn here(home: &Path, pool: &Pool, h: Here) -> Result<i32> {
     worker::signals();
     ensure!(pool.machine[&pool.local].enabled, "local disabled");
@@ -119,6 +140,7 @@ pub fn here(home: &Path, pool: &Pool, h: Here) -> Result<i32> {
     });
     valid(&name)?;
     let cmd = h.argv.join(" ");
+    let quick = quick(h.quick, &cmd);
     let gpu = h.kind.as_deref() == Some("gpu")
         || (!h.no_gpu
             && h.kind.is_none()
@@ -135,7 +157,7 @@ pub fn here(home: &Path, pool: &Pool, h: Here) -> Result<i32> {
     let job = Job {
         project: name,
         gpu,
-        quick: h.quick,
+        quick,
         lane: "here".into(),
         label: h.what.unwrap_or_else(|| h.argv[0].clone()),
         eligible: vec![pool.local.clone()],
@@ -159,17 +181,18 @@ pub fn here(home: &Path, pool: &Pool, h: Here) -> Result<i32> {
             playing: project.and_then(|p| p.playing),
             worker_account: pool.coordinator.is_some(),
             gpu,
-            quick: h.quick,
+            quick,
             lid_ok: h.lid_ok,
             when_away: h.when_away,
             normal: h.priority == "normal",
-            limit: h.quick.then_some(20),
+            limit: quick.then_some(20),
             ..Default::default()
         },
     )
 }
-pub fn direct(home: &Path, pool: &Pool, q: Direct) -> Result<i32> {
+pub fn direct(home: &Path, pool: &Pool, mut q: Direct) -> Result<i32> {
     worker::signals();
+    q.quick = quick(q.quick, &q.command.join(" "));
     pool.check(&q.machine)?;
     valid(&q.repo)?;
     valid(&q.lane)?;
@@ -330,6 +353,7 @@ fn direct_job(
             here: job.here,
             direct: Some(path.clone()),
             seed: None,
+            keep: vec![],
             prefix: String::new(),
             argv: argv
                 .iter()
@@ -380,9 +404,8 @@ fn direct_job(
             return Ok(end.code);
         }
         lease.change(|s, i| {
+            s.vacate(i);
             let j = &mut s.jobs[i];
-            j.machine = None;
-            j.started = None;
             j.attempt_queued = now();
             j.retry_after
                 .insert(name.clone(), now() + 1000 * (1u64 << j.attempt.min(6)));
@@ -448,6 +471,7 @@ impl Work<'_> {
             (None, dir.to_str().context("invalid path")?.to_owned())
         };
         let sent = files::sync(
+            host,
             &format!("{}/", self.stage.display()),
             &dest,
             Some(&self.mirror),
@@ -476,6 +500,7 @@ impl Work<'_> {
             direct: None,
             here: false,
             seed: self.project.seed.clone(),
+            keep: self.project.skip.clone(),
             demand: capacity::Demand::new(machine, j, name),
             policy: limits::Policy {
                 project: j.project.clone(),
@@ -614,7 +639,8 @@ impl Work<'_> {
                 end
             }
         };
-        if end.how == "held" {
+        // Nothing ran, and it goes on waiting: no attempt to account for.
+        if matches!(end.how.as_str(), "held" | "offline") {
             return Ok(end);
         }
         lease.record(Record {
@@ -648,7 +674,7 @@ pub fn task(
         t.command.push_str(word);
     }
     let (root, mut project) = Project::load(t.root.as_deref())?;
-
+    t.quick = quick(t.quick, &t.command);
     ensure!(t.threads > 0, "threads must be positive");
     for pair in &t.env {
         let (k, v) = pair.split_once('=').context("use --env NAME=VALUE")?;
@@ -682,7 +708,7 @@ pub fn task(
         fingerprint: files::hash(&serde_json::to_vec(&(&t.command, &project.env))?),
         ..Job::new()
     };
-    let log = edit(home, |_| read_log(home))?;
+    let log = read_log(home)?;
     j.family = history::family(&t.command);
     j.estimates = j
         .eligible
@@ -720,13 +746,16 @@ pub fn task(
     );
     let tmp = tempfile::tempdir_in(home)?;
     let stage = tmp.path().join("snapshot");
-    if t.quick {
+    let inputs = if t.quick {
         mkdir(&stage)?;
+        Map::new()
     } else if let Some(path) = &t.from {
         files::snapshot(
+            home,
             &path.canonicalize()?,
             &Project {
                 skip: project.skip.clone(),
+                allow_private: project.allow_private.clone(),
                 ..Default::default()
             },
             &t.lane,
@@ -734,9 +763,8 @@ pub fn task(
             &stage,
         )?
     } else {
-        files::snapshot(&root, &project, &t.lane, &t.also, &stage)?
-    }
-    let inputs = files::tree(&stage)?;
+        files::snapshot(home, &root, &project, &t.lane, &t.also, &stage)?
+    };
     j.files = files::hash(&serde_json::to_vec(&inputs)?);
     for rel in inputs.keys() {
         j.input_bytes += fs::symlink_metadata(stage.join(rel))?.len();
@@ -779,6 +807,12 @@ pub fn task(
         let end = work.attempt(&lease, &job, &log)?;
         if worker::cancelled() {
             return Ok(worker::cancel_code());
+        }
+        // Nobody here asked for it: the machine is shutting down, or somebody
+        // ended the worker there. Either way the command didn't finish.
+        let mut end = end;
+        if end.how == "cancelled" {
+            end.how = "disconnected".into();
         }
         if matches!(end.how.as_str(), "lost" | "disconnected") {
             let machine = job.machine.as_ref().unwrap();
@@ -826,8 +860,17 @@ pub fn task(
             _ => return Ok(end.code),
         }
         lease.change(|s, i| {
+            let old = s.vacate(i).unwrap();
+            if end.how == "offline" {
+                // One that may leave is left alone longer: asking keeps it awake.
+                let rest = if pool.machine[&old].leaves {
+                    300_000
+                } else {
+                    30_000
+                };
+                s.down.insert(old.clone(), now() + rest);
+            }
             let j = &mut s.jobs[i];
-            let old = j.machine.take().unwrap();
             if matches!(end.how.as_str(), "stopped" | "lost" | "disconnected") {
                 j.grant = None;
                 j.allowed = None;
@@ -842,7 +885,6 @@ pub fn task(
             } else if end.how == "not sent" {
                 j.retry_after.insert(old, now() + 1000);
             }
-            j.started = None;
             j.attempt_queued = now();
             if let Some(n) = j.reserved.clone() {
                 j.eligible.sort_by_key(|k| k != &n)

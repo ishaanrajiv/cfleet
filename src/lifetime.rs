@@ -1,10 +1,12 @@
 // A one-shot watchdog inherits the worker's capacity and mirror locks.
-// The command announces its process group before exec. EOF kills that group
-// even if the worker itself was killed or the command group was suspended.
+// The command announces its session before exec. EOF ends that session even if
+// the worker itself was killed or the command was suspended. The lookup needs
+// more than async-signal-safe calls, so the watchdog starts a helper for it and
+// keeps the locks until the helper is done.
 use crate::*;
 use std::os::{
     fd::AsRawFd,
-    unix::{net::UnixStream, process::CommandExt},
+    unix::{ffi::OsStringExt, net::UnixStream, process::CommandExt},
 };
 
 pub struct Guard {
@@ -16,6 +18,8 @@ impl Guard {
         let (read, write) = UnixStream::pair()?;
         let rx = read.as_raw_fd();
         let tx = write.as_raw_fd();
+        let helper = std::ffi::CString::new(env::current_exe()?.into_os_string().into_vec())?;
+        let verb = c"__reap";
         // Worker already has a heartbeat thread. Only async-signal-safe
         // system calls are allowed in the forked branch, including on error.
         unsafe {
@@ -41,6 +45,29 @@ impl Guard {
                 while libc::read(rx, (&raw mut byte).cast(), 1) != 0 {}
                 if group > 1 {
                     libc::kill(-group, libc::SIGKILL);
+                    let mut digits = [0u8; 12];
+                    let mut at = digits.len() - 1;
+                    let mut n = group;
+                    while n > 0 {
+                        at -= 1;
+                        digits[at] = b'0' + (n % 10) as u8;
+                        n /= 10;
+                    }
+                    let child = libc::fork();
+                    if child == 0 {
+                        let args = [
+                            helper.as_ptr(),
+                            verb.as_ptr(),
+                            digits.as_ptr().add(at).cast(),
+                            std::ptr::null(),
+                        ];
+                        libc::execv(helper.as_ptr(), args.as_ptr());
+                        libc::_exit(127);
+                    }
+                    while child > 0
+                        && libc::waitpid(child, std::ptr::null_mut(), 0) < 0
+                        && errno() == libc::EINTR
+                    {}
                 }
                 libc::_exit(0);
             }
@@ -91,4 +118,7 @@ pub fn exited(pid: u32) -> Result<bool> {
         }
         Ok(info.si_pid() != 0)
     }
+}
+fn errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }

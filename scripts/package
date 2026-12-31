@@ -1,0 +1,27 @@
+#!/bin/sh
+# Build a release archive for this host in target/package, with its checksum.
+# --draft allows one without the project's license, for local tests only.
+set -eu
+cd "$(dirname "$0")/.."
+case "$(uname -sm)" in
+    "Linux x86_64") platform=linux-x86_64 ;;
+    "Linux aarch64") platform=linux-aarch64 ;;
+    "Darwin arm64") platform=macos-aarch64 ;;
+    "Darwin x86_64") platform=macos-x86_64 ;;
+    *) echo "unsupported host" >&2; exit 1 ;;
+esac
+if ! ls LICENSE* >/dev/null 2>&1 && [ "${1:-}" != --draft ]; then
+    echo "The project has no license yet. Add one, or pass --draft for a local test." >&2
+    exit 1
+fi
+cargo build --release --locked -j "${CARGO_BUILD_JOBS:-4}"
+name="cfleet-$(target/release/cfleet --version | cut -d ' ' -f 2)-$platform"
+rm -rf "target/package/$name"
+mkdir -p "target/package/$name"
+cp target/release/cfleet README.md SECURITY.md "target/package/$name/"
+cp LICENSE* "target/package/$name/" 2>/dev/null || :
+scripts/notices > "target/package/$name/THIRD-PARTY-NOTICES.txt"
+cd target/package
+tar -czf "$name.tar.gz" "$name"
+if command -v sha256sum >/dev/null; then sha256sum "$name.tar.gz"; else shasum -a 256 "$name.tar.gz"; fi > "$name.tar.gz.sha256"
+cat "$name.tar.gz.sha256"

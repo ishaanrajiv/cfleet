@@ -362,7 +362,10 @@ fn offline_fallback() {
         l.ok(&["run", "one", "echo $CFLEET_MACHINE"]).trim(),
         "local"
     );
-    assert_eq!(l.json(&["ledger", "--ends"])["ends"]["offline"], 1);
+    // Nothing ran on the machine that didn't answer, so only one attempt counts.
+    let ledger = l.json(&["ledger", "--ends"]);
+    assert_eq!(ledger["attempts"], 1);
+    assert_eq!(ledger["ends"]["passed"], 1);
     let path = l.dir.join("state/machines.toml");
     fs::write(
         &path,
@@ -2144,4 +2147,324 @@ threads=2
     l.ok(&["mine", "one", "--off"]);
     fs::write(l.dir.join("disconnect"), "").unwrap();
     assert_eq!(place(&first), (255, String::new()));
+}
+
+fn alive(tag: &str) -> usize {
+    let out = Command::new("ps").args(["-axo", "args="]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.trim() == format!("sleep {tag}"))
+        .count()
+}
+#[test]
+fn children_in_their_own_process_group_end_with_the_job() {
+    let l = Lab::new();
+    l.worker();
+    // timeout(1) moves itself and its child out of the shell's group. Perl is
+    // on every supported system and does the same.
+    let away = |tag: &str| format!("perl -e 'setpgrp(0,0); system(\"sleep\",\"{tag}\")'; true");
+    // The owner takes the machine.
+    let tag = format!("61.{}", std::process::id());
+    let job = l.start(&["run", "own", "--on", "helper", "--why", "test", &away(&tag)]);
+    l.until(|| alive(&tag) == 1);
+    l.ok(&["mine", "helper", "--now"]);
+    l.until(|| alive(&tag) == 0);
+    drop(job);
+    l.ok(&["mine", "helper", "--off"]);
+    // The caller gives up.
+    let tag = format!("62.{}", std::process::id());
+    let job = l.start(&["run", "own", &away(&tag)]);
+    l.until(|| alive(&tag) == 1);
+    unsafe { libc::kill(job.0.id() as i32, libc::SIGTERM) };
+    assert_eq!(job.code(), 143);
+    assert_eq!(alive(&tag), 0);
+    // The worker is killed outright, and its watchdog cleans up.
+    let tag = format!("63.{}", std::process::id());
+    let note = l.dir.join("leader");
+    let cmd = format!("echo $PPID > '{}'; {}", note.display(), away(&tag));
+    let job = l.start(&["run", "own", "--on", "helper", "--why", "test", &cmd]);
+    l.until(|| alive(&tag) == 1);
+    let worker: i32 = fs::read_to_string(note).unwrap().trim().parse().unwrap();
+    unsafe { libc::kill(worker, libc::SIGKILL) };
+    l.until(|| alive(&tag) == 0);
+    drop(job);
+}
+#[test]
+fn a_worker_that_is_shut_down_did_not_finish_the_job() {
+    let l = Lab::new();
+    l.worker();
+    let note = l.dir.join("leader");
+    let cmd = format!("echo $PPID > '{}'; sleep 20", note.display());
+    let job = l.start(&["run", "own", "--on", "helper", "--why", "test", &cmd]);
+    l.until(|| fs::read_to_string(&note).is_ok_and(|s| s.ends_with('\n')));
+    let worker: i32 = fs::read_to_string(note).unwrap().trim().parse().unwrap();
+    unsafe { libc::kill(worker, libc::SIGTERM) };
+    assert_eq!(job.code(), 255);
+}
+#[test]
+fn nested_caches_stay_and_source_folders_named_target_are_sent() {
+    let l = Lab::new();
+    l.worker();
+    for (path, text) in [
+        ("ios/a.swift", "a"),
+        ("src/target/mod.rs", "mod"),
+        ("crates/x/target/CACHEDIR.TAG", "Signature"),
+        ("crates/x/target/debug/big", "made here"),
+        ("crates/x/lib.rs", "lib"),
+        ("old/gone", "x"),
+    ] {
+        let p = l.project.join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+    let made = "mkdir -p ios/build crates/x/target old/build; echo o > ios/build/x.o; echo Signature > crates/x/target/CACHEDIR.TAG; echo l > crates/x/target/lib.o; echo b > old/build/b";
+    for machine in ["helper", "local"] {
+        fs::create_dir_all(l.project.join("old")).unwrap();
+        fs::write(l.project.join("old/gone"), "x").unwrap();
+        let run = |cmd: &str| l.ok(&["run", "a", "--on", machine, "--why", "test", cmd]);
+        run(&format!(
+            "test -f src/target/mod.rs && test ! -e crates/x/target/debug && {made}"
+        ));
+        fs::remove_dir_all(l.project.join("old")).unwrap();
+        run("cat ios/build/x.o crates/x/target/lib.o && test ! -e old/gone");
+    }
+    // The same for a lane that sends the last commit.
+    fs::write(
+        l.project.join("cfleet.toml"),
+        "name='work'\nlinux='.'\n[lanes]\nc=[]\n",
+    )
+    .unwrap();
+    l.git(&["init", "-q"]);
+    l.git(&["add", "ios", "src", "cfleet.toml"]);
+    l.git(&["commit", "-qm", "x"]);
+    l.ok(&["run", "c", "test -f src/target/mod.rs"]);
+}
+#[test]
+fn skipped_paths_on_the_worker_are_its_own() {
+    let l = Lab::new();
+    l.worker();
+    fs::write(
+        l.project.join("cfleet.toml"),
+        "name='work'\nlinux='.'\nskip=['assets/made']\n",
+    )
+    .unwrap();
+    fs::create_dir_all(l.project.join("assets/made")).unwrap();
+    fs::write(l.project.join("assets/made/here"), "x").unwrap();
+    l.ok(&[
+        "run",
+        "a",
+        "test ! -e assets/made/here; mkdir -p assets/made; echo there > assets/made/there",
+    ]);
+    l.ok(&["run", "a", "cat assets/made/there"]);
+}
+#[test]
+fn unchanged_inputs_are_not_copied_again_and_changes_always_arrive() {
+    use std::os::unix::fs::MetadataExt;
+    let l = Lab::new();
+    l.worker();
+    for i in 0..50 {
+        fs::write(l.project.join(format!("f{i}")), format!("{i}")).unwrap();
+    }
+    l.ok(&["run", "a", "true"]);
+    let mirrors = l.dir.join("remote/.cache/cfleet/mirrors");
+    let mirror = fs::read_dir(mirrors)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.join("f1").exists())
+        .unwrap();
+    let inode = |n: &str| mirror.join(n).metadata().unwrap().ino();
+    let (kept, was) = (inode("f1"), inode("f2"));
+    // Same size, and the old date put back: only the change time tells.
+    let path = l.project.join("f2");
+    let date = path.metadata().unwrap().modified().unwrap();
+    fs::write(&path, "Z").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(date)
+        .unwrap();
+    // A job that edits its own inputs in place doesn't change the next job's.
+    assert_eq!(l.ok(&["run", "a", "cat f2; echo changed > f3"]), "Z");
+    assert_eq!(l.ok(&["run", "a", "cat f2 f3"]), "Z3");
+    assert_eq!(inode("f1"), kept);
+    assert_ne!(inode("f2"), was);
+    assert_eq!(fs::read_to_string(l.project.join("f3")).unwrap(), "3");
+    // The store survives a snapshot that its owner edits.
+    let stage = l.dir.join("mine");
+    l.ok(&["stage", "a", stage.to_str().unwrap()]);
+    fs::write(stage.join("f1"), "edited").unwrap();
+    assert_eq!(l.ok(&["run", "a", "cat f1"]), "1");
+}
+#[test]
+fn commits_of_a_project_inside_a_repository() {
+    let l = Lab::new();
+    let sub = l.project.join("apps/one");
+    fs::create_dir_all(sub.join("src")).unwrap();
+    fs::write(
+        sub.join("cfleet.toml"),
+        "name='one'\nallow_private=['src/test.pem']\n[lanes]\nc=[]\nd=['src/a']\n",
+    )
+    .unwrap();
+    fs::write(sub.join("src/a"), "committed").unwrap();
+    fs::write(sub.join("src/test.pem"), "fixture").unwrap();
+    fs::write(sub.join("src/other.pem"), "private").unwrap();
+    symlink("a", sub.join("src/link")).unwrap();
+    l.git(&["init", "-q"]);
+    l.git(&["add", "."]);
+    l.git(&["commit", "-qm", "x"]);
+    fs::write(sub.join("src/a"), "edited").unwrap();
+    let run = |lane: &str| {
+        let o = l
+            .cmd(&[
+                "run",
+                lane,
+                "cat src/link; cat src/test.pem; test ! -e src/other.pem",
+            ])
+            .current_dir(&sub)
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&o.stderr).contains("other.pem"));
+        success(o)
+    };
+    for _ in 0..2 {
+        assert_eq!(run("c"), "committedfixture");
+        assert_eq!(run("d"), "editedfixture");
+    }
+}
+#[test]
+fn builds_do_not_pass_as_a_quick_look() {
+    let l = Lab::new();
+    l.ok(&["run", "a", "true"]);
+    l.ok(&["mine", "local"]);
+    l.ok(&["run", "a", "--quick", "echo look"]);
+    let job = l.start(&["here", "--quick", "--", "echo", "cargo", "build"]);
+    l.until(|| l.json(&["status"])["jobs"].as_array().unwrap().len() == 1);
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(l.json(&["status"])["machines"][0]["running"], 0);
+    l.ok(&["mine", "local", "--off"]);
+    assert_eq!(job.code(), 0);
+}
+#[test]
+fn exclusive_jobs_follow_each_other_directly() {
+    let l = Lab::new();
+    let log = l.dir.join("order");
+    let gate = l.dir.join("gate");
+    let step = |name: &str| format!("echo {name} >> '{}'", log.display());
+    let first = l.start(&[
+        "run",
+        "one",
+        "--alone",
+        &format!(
+            "until test -f '{}'; do sleep .05; done; {}",
+            gate.display(),
+            step("first")
+        ),
+    ]);
+    l.until(|| l.json(&["status"])["machines"][0]["running"] == 1);
+    let queued = |n: usize| l.until(|| l.json(&["status"])["jobs"].as_array().unwrap().len() == n);
+    let plain = l.start(&["run", "two", &step("plain")]);
+    queued(2);
+    let next = l.start(&["run", "three", "--alone", &step("next")]);
+    queued(3);
+    let owner = l.start(&["run", "four", "--owner", &step("owner")]);
+    queued(4);
+    fs::write(gate, "").unwrap();
+    for j in [first, plain, next, owner] {
+        assert_eq!(j.code(), 0);
+    }
+    let order = fs::read_to_string(log).unwrap();
+    assert!(order.starts_with("first\nowner\n"), "{order}");
+}
+#[test]
+fn a_row_of_exclusive_jobs_passes_an_earlier_ordinary_one() {
+    let l = Lab::new();
+    let log = l.dir.join("order");
+    let gate = l.dir.join("gate");
+    let step = |name: &str| format!("echo {name} >> '{}'", log.display());
+    let first = l.start(&[
+        "run",
+        "one",
+        "--alone",
+        &format!(
+            "until test -f '{}'; do sleep .05; done; {}",
+            gate.display(),
+            step("first")
+        ),
+    ]);
+    l.until(|| l.json(&["status"])["machines"][0]["running"] == 1);
+    let queued = |n: usize| l.until(|| l.json(&["status"])["jobs"].as_array().unwrap().len() == n);
+    let plain = l.start(&["run", "two", &step("plain")]);
+    queued(2);
+    let next = l.start(&["run", "three", "--alone", &step("next")]);
+    queued(3);
+    fs::write(gate, "").unwrap();
+    for j in [first, plain, next] {
+        assert_eq!(j.code(), 0);
+    }
+    assert_eq!(fs::read_to_string(log).unwrap(), "first\nnext\nplain\n");
+}
+#[test]
+fn a_machine_that_does_not_answer_is_left_alone_by_the_next_job() {
+    let l = Lab::new();
+    l.worker();
+    fs::write(l.dir.join("offline"), "").unwrap();
+    assert_eq!(l.ok(&["run", "a", "echo $CFLEET_MACHINE"]), "local\n");
+    let calls = || {
+        fs::read_to_string(l.dir.join("transport"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    let before = calls();
+    assert_eq!(l.ok(&["run", "b", "echo $CFLEET_MACHINE"]), "local\n");
+    assert_eq!(calls(), before);
+    assert_eq!(l.json(&["ledger"])["attempts"], 2);
+    // Asked for by name it is tried all the same.
+    fs::remove_file(l.dir.join("offline")).unwrap();
+    assert_eq!(
+        l.ok(&[
+            "run",
+            "a",
+            "--on",
+            "helper",
+            "--why",
+            "test",
+            "echo $CFLEET_MACHINE"
+        ]),
+        "helper\n"
+    );
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn here_reads_the_callers_terminal() {
+    // A terminal with job control: a background group that reads it is stopped.
+    let l = Lab::new();
+    let script = l.dir.join("ask.sh");
+    fs::write(
+        &script,
+        format!("'{BIN}' here -- sh -c 'read x; echo got=$x'\n"),
+    )
+    .unwrap();
+    let mut c = l.cmd(&[]);
+    let mut full = Command::new("timeout");
+    full.args(["-k1", "10", "script", "-qec"])
+        .arg(format!("bash -i '{}'", script.display()))
+        .arg("/dev/null")
+        .env_clear()
+        .current_dir(&l.project)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    for (k, v) in c.args(["x"]).get_envs() {
+        full.env(k, v.unwrap());
+    }
+    let mut child = full.spawn().unwrap();
+    use std::io::Write;
+    let mut input = child.stdin.take().unwrap();
+    thread::sleep(Duration::from_millis(700));
+    input.write_all(b"hello\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    drop(input);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("got=hello"), "{text}");
 }

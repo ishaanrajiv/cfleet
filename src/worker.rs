@@ -38,6 +38,8 @@ pub struct Request {
     pub direct: Option<PathBuf>,
     pub here: bool,
     pub seed: Option<String>,
+    #[serde(default)]
+    pub keep: Vec<String>,
     pub prefix: String,
     pub mirror: String,
     pub machine: String,
@@ -88,6 +90,22 @@ impl Pulse {
             End::new(250, "stopped")
         }
     }
+}
+// A noninteractive SSH session starts with the system's own folders only.
+// Installed tools go first, as in a login shell, unless PATH has them already.
+pub fn tool_path() -> Result<std::ffi::OsString> {
+    let old = env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect::<Vec<_>>();
+    let mut first = vec![];
+    if cfg!(target_os = "macos") {
+        first.push(PathBuf::from("/opt/homebrew/bin"));
+        first.push(PathBuf::from("/usr/local/bin"));
+    }
+    if let Some(home) = env::var_os("HOME") {
+        first.push(PathBuf::from(home).join(".local/bin"))
+    }
+    first.retain(|p| !old.contains(p));
+    first.extend(old);
+    Ok(env::join_paths(first)?)
 }
 // Shell selection belongs to the executing host. Direct calls already
 // supply an argv and must never be re-parsed as shell code.
@@ -151,7 +169,17 @@ pub fn execute(
             .args(cmd.get_args());
         cmd = scope;
     }
-    cmd.current_dir(dir).process_group(0);
+    cmd.current_dir(dir);
+    // A session of its own also lets a command read the caller's terminal,
+    // which a background process group may not.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     if here {
         // The supervisor uses stdin for heartbeats. FD 3 carries the caller's stdin.
         use std::os::fd::FromRawFd;
@@ -170,15 +198,7 @@ pub fn execute(
         cmd.env(k, value);
     }
     if !here && !req.env.contains_key("PATH") {
-        let mut paths =
-            env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect::<Vec<_>>();
-        if let Some(home) = env::var_os("HOME") {
-            paths.push(PathBuf::from(home).join(".local/bin"))
-        }
-        if cfg!(target_os = "macos") {
-            paths.push(PathBuf::from("/opt/homebrew/bin"))
-        }
-        cmd.env("PATH", env::join_paths(paths)?);
+        cmd.env("PATH", tool_path()?);
     }
     cmd.env("CFLEET_MACHINE", &req.machine)
         .env("CFLEET_THREADS", req.threads.to_string())
@@ -249,7 +269,8 @@ pub fn execute(
         };
     let began = Instant::now();
     let limit = req.policy.limit.map(Duration::from_secs);
-    let group = -(child.id() as i32);
+    let leader = child.id() as i32;
+    let mut suspended = Instant::now();
     let mut sample = Instant::now();
     let mut paused = None::<Instant>;
     let mut paused_ms = 0;
@@ -283,14 +304,21 @@ pub fn execute(
             || matches!(state, Decision::Stop)
         {
             // Keep the group leader unreaped through both signals to prevent PID reuse.
-            unsafe {
-                libc::kill(group, libc::SIGCONT);
-                libc::kill(group, libc::SIGTERM);
-            }
+            // List first: once the leader is gone, a child in a session of its
+            // own can no longer be traced back to it.
+            let ours = process::signal_all(leader, &[libc::SIGCONT, libc::SIGTERM]);
             let grace = Instant::now();
-            while grace.elapsed() < Duration::from_secs(3) && !lifetime::exited(child.id())? {
+            // Each of them gets the time to save, also after the shell has gone.
+            let others = |p: &i32| *p != leader && unsafe { libc::kill(*p, 0) } == 0;
+            while grace.elapsed() < Duration::from_secs(3)
+                && (!lifetime::exited(child.id())? || ours.iter().any(others))
+            {
                 thread::sleep(Duration::from_millis(40));
             }
+            process::signal(
+                &ours.into_iter().filter(|p| *p != leader).collect(),
+                &[libc::SIGKILL],
+            );
             drop(guard);
             child.wait()?;
             let pulse = check?;
@@ -305,16 +333,17 @@ pub fn execute(
         if let Decision::Wait(reason) = state {
             if paused.is_none() {
                 eprintln!("cfleet: paused for {reason}");
-                unsafe {
-                    libc::kill(group, libc::SIGSTOP);
-                }
-                paused = Some(Instant::now())
+                process::signal_all(leader, &[libc::SIGSTOP]);
+                paused = Some(Instant::now());
+                suspended = Instant::now();
+            } else if suspended.elapsed().as_secs() >= 1 {
+                // Catch what was forked between the listing and the signal.
+                process::signal_all(leader, &[libc::SIGSTOP]);
+                suspended = Instant::now();
             }
         } else if let Some(t) = paused.take() {
             paused_ms += t.elapsed().as_millis() as u64;
-            unsafe {
-                libc::kill(group, libc::SIGCONT);
-            }
+            process::signal_all(leader, &[libc::SIGCONT]);
         }
         thread::sleep(Duration::from_millis(80));
     };
@@ -342,18 +371,20 @@ pub fn execute(
     }
     Ok(end)
 }
-// A command may regenerate the same bytes. Record the change time as well.
-fn output_versions(out: &Path) -> Result<Map<PathBuf, String>> {
+// A command may write the same bytes again, and the change time tells. It is
+// enough by itself: nothing here reads what a lane has collected in out/.
+fn output_versions(out: &Path) -> Result<Map<PathBuf, (u64, u64, i64, i64)>> {
     use std::os::unix::fs::MetadataExt;
-    let mut files = files::tree(out)?;
-    for (rel, value) in &mut files {
-        let stat = fs::symlink_metadata(out.join(rel))?;
-        value.push_str(&format!(
-            ":{}:{}:{}",
-            stat.ino(),
-            stat.ctime(),
-            stat.ctime_nsec()
-        ));
+    let mut files = Map::new();
+    for item in walkdir::WalkDir::new(out) {
+        let e = item?;
+        if e.file_type().is_file() {
+            let m = e.metadata()?;
+            files.insert(
+                e.path().strip_prefix(out)?.to_owned(),
+                (m.ino(), m.size(), m.ctime(), m.ctime_nsec()),
+            );
+        }
     }
     Ok(files)
 }
@@ -426,6 +457,7 @@ fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<Pulse>)
     }
     if !req.policy.quick {
         mkdir(&dir)?;
+        files::sweep(base);
         let caps = &req.policy.limits;
         if let Err(e) = files::prune(
             base,
@@ -438,7 +470,7 @@ fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<Pulse>)
         if let Some(seed) = &req.seed {
             files::seed(&mirrors, &dir, &req.prefix, seed)?
         }
-        let copied = files::apply(&incoming, &dir, req.seed.as_deref());
+        let copied = files::apply(&incoming, &dir, req.seed.as_deref(), &req.keep);
         let _ = fs::remove_dir_all(&incoming);
         if let Err(e) = copied {
             eprintln!("cfleet: staging failed: {e}");
@@ -461,7 +493,7 @@ fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<Pulse>)
 
     if !matches!(end.how.as_str(), "stopped" | "cancelled" | "disconnected") {
         for (rel, digest) in output_versions(&out)? {
-            if before.get(&rel) == Some(&digest) || out.join(&rel).is_symlink() {
+            if before.get(&rel) == Some(&digest) {
                 continue;
             }
             let dest = result.join("out").join(&rel);
@@ -551,7 +583,7 @@ impl std::fmt::Display for Offline {
 }
 impl std::error::Error for Offline {}
 pub fn prepare(home: &Path, host: &str, mirror: &str, expected_os: &str) -> Result<String> {
-    let platform = files::ssh(host).arg("uname -sm").output()?;
+    let platform = files::ssh_open(host).arg("uname -sm").output()?;
     if platform.status.code() == Some(255) {
         return Err(Offline.into());
     }
@@ -605,7 +637,7 @@ pub fn remote(
 ) -> Result<i32> {
     let first = beat()?;
     let mut command = if let Some((host, bin)) = target {
-        let mut c = files::ssh(host);
+        let mut c = files::ssh_alone(host);
         c.arg(format!("exec {bin} __worker"));
         c
     } else {

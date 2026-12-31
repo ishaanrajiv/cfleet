@@ -34,6 +34,7 @@ pub fn supervise(args: Vec<OsString>) -> Result<i32> {
     worker::signals();
     let mut child = Command::new("rsync")
         .env("LC_ALL", "C")
+        .env("PATH", worker::tool_path()?)
         .args(args)
         .stdin(Stdio::null())
         .process_group(0)
