@@ -88,6 +88,16 @@ exec sh -c "$*"
         };
         l.ok(&["init"]);
         l.ok(&["init", "--project"]);
+        // The tests count on four threads, whatever this host has.
+        let pool = l.dir.join("state/machines.toml");
+        fs::write(
+            pool,
+            format!(
+                "local = \"local\"\n\n[machine.local]\nos = {:?}\nthreads = 4\nslots = 2\n",
+                std::env::consts::OS
+            ),
+        )
+        .unwrap();
         l
     }
     fn cmd(&self, a: &[&str]) -> Command {
@@ -295,7 +305,10 @@ fn mine_clears_free_and_stops_here() {
     l.until(|| l.project.join("running").exists());
     let m = l.json(&["mine", "local", "--in", "1s", "--json"]);
     assert_eq!(m["jobs"][0]["who"], "owner-id");
-    assert_eq!(l.json(&["status", "--json"])["machines"][0]["free"], false);
+    assert_eq!(
+        l.json(&["status", "--json"])["machines"][0]["preferred"],
+        false
+    );
     assert_eq!(j.code(), 250);
     l.ok(&["mine", "local", "--off"]);
     assert_eq!(l.json(&["status", "--json"])["jobs"], serde_json::json!([]));
@@ -1401,10 +1414,10 @@ fn mismatched_worker_and_missing_cross_build_fail_before_execution() {
     assert!(!l.dir.join("remote/.cache/cfleet/bin").exists());
 }
 
-// Replay the same ordered cases as scripts/compare. Each case starts with
+// Replay ordered cases with known results. Each case starts with
 // clean returned files but retains the warm mirrors and the job history.
 #[test]
-fn reference_contract() {
+fn saved_cases() {
     use serde_json::json;
     let l = Lab::new();
     fs::write(
@@ -1421,14 +1434,14 @@ fn reference_contract() {
     for file in ["a", "b"] {
         fs::write(l.project.join(file), "edited\n").unwrap();
     }
-    let cases: Vec<Value> = serde_json::from_str(include_str!("reference.json")).unwrap();
+    let cases: Vec<Value> = serde_json::from_str(include_str!("cases.json")).unwrap();
     for case in cases {
         let out = l.project.join("out");
         if out.exists() {
             fs::remove_dir_all(&out).unwrap();
         }
         let mut args: Vec<String> = serde_json::from_value(case["args"].clone()).unwrap();
-        // The reference host uses Bash. These two cases ask for the
+        // The cases were recorded with Bash. These two cases ask for the
         // native OS capability and verify the native shell respectively.
         if std::env::consts::OS == "macos" {
             for arg in &mut args {
@@ -2195,7 +2208,7 @@ fn direct_queue_handles_offline_and_aliases_of_a_directory() {
 }
 
 #[test]
-fn two_worker_reference_contract() {
+fn two_workers() {
     let l = Lab::new();
     let cfg = l.dir.join("state/machines.toml");
     fs::write(
@@ -2593,6 +2606,179 @@ fn here_reads_the_callers_terminal() {
     drop(input);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("got=hello"), "{text}");
+}
+
+fn fixes(v: &Value, state: &str) -> Vec<String> {
+    let checks = v["checks"].as_array().unwrap();
+    checks
+        .iter()
+        .filter(|c| c["state"] == state)
+        .map(|c| format!("{}: {}", c["check"].as_str().unwrap(), c["fix"]))
+        .collect()
+}
+#[test]
+fn a_machine_is_added_once_and_only_if_it_works() {
+    let l = Lab::new();
+    let pool = l.dir.join("state/machines.toml");
+    // What a person wrote stays as it is.
+    let mine = format!("# mine\n{}", fs::read_to_string(&pool).unwrap());
+    fs::write(&pool, &mine).unwrap();
+    let add = |args: &[&str]| {
+        let args = [&["add", "--json"], args].concat();
+        let o = l.cmd(&args).output().unwrap();
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap_or_default();
+        (o.status.code().unwrap(), v)
+    };
+    fs::write(l.dir.join("offline"), "").unwrap();
+    let (code, v) = add(&["fixture"]);
+    assert_eq!((code, &v["added"]), (1, &Value::Bool(false)));
+    assert!(fixes(&v, "failed")[0].contains("ssh -v fixture"), "{v}");
+    fs::remove_file(l.dir.join("offline")).unwrap();
+    assert_eq!(add(&["-oProxyCommand=x"]).0, 2);
+    assert_eq!(add(&["a b"]).0, 1);
+    let (code, v) = add(&["fixture", "--dry-run", "--threads", "3"]);
+    assert_eq!((code, &v["added"]), (0, &Value::Bool(false)));
+    assert!(v["entry"].as_str().unwrap().contains("threads = 3"));
+    assert!(!l.dir.join("remote/.cache").exists());
+    assert_eq!(fs::read_to_string(&pool).unwrap(), mine);
+    let (code, v) = add(&["fixture", "--name", "local"]);
+    assert_eq!((code, v), (1, Value::Null));
+    let (code, v) = add(&["fixture", "--name", "helper", "--threads", "3"]);
+    assert_eq!((code, &v["added"]), (0, &Value::Bool(true)), "{v}");
+    let text = fs::read_to_string(&pool).unwrap();
+    assert!(text.starts_with(mine.trim_end()));
+    let (code, v) = add(&["fixture"]);
+    assert_eq!((code, &v["added"]), (0, &Value::Bool(false)));
+    assert_eq!(v["name"], "helper");
+    assert_eq!(fs::read_to_string(&pool).unwrap(), text);
+    let job = [
+        "run",
+        "a",
+        "--on",
+        "helper",
+        "--why",
+        "t",
+        "echo $CFLEET_MACHINE",
+    ];
+    assert_eq!(l.ok(&job), "helper\n");
+    // The first machine also makes the list.
+    fs::remove_file(&pool).unwrap();
+    assert_eq!(add(&["fixture"]).0, 0);
+    assert_eq!(l.json(&["status"])["machines"].as_array().unwrap().len(), 2);
+}
+#[test]
+fn doctor_finds_what_is_wrong_with_every_machine() {
+    let l = Lab::new();
+    l.worker();
+    let doctor = |args: &[&str]| {
+        let args = [&["doctor", "--json"], args].concat();
+        let o = l.cmd(&args).output().unwrap();
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(v["ok"], o.status.success());
+        v
+    };
+    let v = doctor(&[]);
+    assert!(fixes(&v, "failed").is_empty(), "{v}");
+    let other = if cfg!(target_os = "macos") {
+        "Linux x86_64"
+    } else {
+        "Darwin arm64\ncores 4\ntool rsync\ntool shasum\ntool zsh\nbattery"
+    };
+    fs::write(l.dir.join("platform"), other).unwrap();
+    fs::write(l.dir.join("offline"), "").unwrap();
+    assert_eq!(fixes(&doctor(&["helper"]), "failed").len(), 1);
+    assert!(fixes(&doctor(&["--local"]), "failed").is_empty());
+    assert!(fixes(&doctor(&["local"]), "failed").is_empty());
+    let v = l.json(&["status", "--probe", "helper"]);
+    assert!(
+        v["machines"][0]["problem"]
+            .as_str()
+            .unwrap()
+            .contains("ssh -v")
+    );
+}
+#[test]
+fn an_archive_brings_the_builds_for_other_platforms() {
+    let l = Lab::new();
+    let (os, arch, uname) = if cfg!(target_os = "macos") {
+        ("linux", "x86_64", "Linux x86_64")
+    } else {
+        ("macos", "aarch64", "Darwin arm64")
+    };
+    l.worker_os(os);
+    fs::write(l.dir.join("platform"), uname).unwrap();
+    let archive = l.dir.join("archive");
+    let build = archive.join(format!("workers/{os}-{arch}"));
+    fs::create_dir_all(&build).unwrap();
+    fs::copy(BIN, archive.join("cfleet")).unwrap();
+    fs::copy(BIN, build.join("cfleet")).unwrap();
+    let run = |bin: &Path, args: &[&str]| {
+        let base = l.cmd(args);
+        let mut c = Command::new(bin);
+        c.env_clear()
+            .envs(base.get_envs().filter_map(|(k, v)| Some((k, v?))))
+            .current_dir(&l.project)
+            .args(args);
+        c.output().unwrap()
+    };
+    let job = [
+        "run", "a", "--on", "helper", "--why", "t", "--lid-ok", "echo hi",
+    ];
+    let missing = run(Path::new(BIN), &job);
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("without a build"));
+    assert_eq!(success(run(&archive.join("cfleet"), &job)), "hi\n");
+    let prefix = l.dir.join("prefix");
+    let install = ["install", "--prefix", prefix.to_str().unwrap()];
+    success(run(&archive.join("cfleet"), &install));
+    fs::remove_dir_all(&archive).unwrap();
+    assert_eq!(success(run(&prefix.join("bin/cfleet"), &job)), "hi\n");
+}
+#[test]
+fn a_skip_that_keeps_nothing_back_is_reported() {
+    let l = Lab::new();
+    fs::create_dir(l.project.join("private")).unwrap();
+    fs::write(l.project.join("private/a"), "secret").unwrap();
+    let stage = |skip: &str, to: &str| {
+        let text = format!("name='demo'\nskip=[{skip}]\n");
+        fs::write(l.project.join("cfleet.toml"), text).unwrap();
+        l.json(&["stage", "a", l.dir.join(to).to_str().unwrap()])
+    };
+    let v = stage("'privat','private/*','Private'", "one");
+    assert_eq!(v["skip_matches_nothing"].as_array().unwrap().len(), 3);
+    assert!(v["files"].to_string().contains("private/a"));
+    let v = stage("'./private/'", "two");
+    assert_eq!(v["skip_matches_nothing"], serde_json::json!([]));
+    assert!(!v.to_string().contains("private/a"));
+    let text = "name='demo'\nskip=['a/../private']\n";
+    fs::write(l.project.join("cfleet.toml"), text).unwrap();
+    assert!(
+        !l.cmd(&["run", "a", "true"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+#[test]
+fn guides_and_manifest_are_usable() {
+    let l = Lab::new();
+    assert!(l.ok(&["guide"]).contains("cfleet guide setup"));
+    assert!(l.ok(&["guide", "setup"]).contains("cfleet add"));
+    let odd = l.dir.join("My app.v2");
+    fs::create_dir(&odd).unwrap();
+    let run = |args: &[&str]| success(l.cmd(args).current_dir(&odd).output().unwrap());
+    run(&["init", "--project"]);
+    assert_eq!(run(&["run", "a", "echo hi"]), "hi\n");
+    // The suggestions in the manifest are valid settings.
+    let p = odd.join("cfleet.toml");
+    let text = fs::read_to_string(&p).unwrap();
+    fn on(l: &str) -> Option<&str> {
+        l.strip_prefix("# ")
+            .filter(|l| l.contains('=') || l.starts_with('['))
+    }
+    let text: Vec<_> = text.lines().map(|l| on(l).unwrap_or(l)).collect();
+    fs::write(&p, text.join("\n")).unwrap();
+    assert_eq!(run(&["run", "a", "echo hi"]), "hi\n");
 }
 
 // The clamp is a program of the system, so only a real Mac tells whether it runs.

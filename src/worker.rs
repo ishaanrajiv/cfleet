@@ -637,33 +637,65 @@ impl std::fmt::Display for Offline {
     }
 }
 impl std::error::Error for Offline {}
-pub fn prepare(home: &Path, host: &str, mirror: &str, expected_os: &str) -> Result<String> {
-    let platform = files::ssh_open(host).arg("uname -sm").output()?;
-    if platform.status.code() == Some(255) {
-        return Err(Offline.into());
+#[derive(Debug)]
+pub struct NoBuild(String, PathBuf);
+impl std::fmt::Display for NoBuild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "this cfleet came without a build for {} (a matching one can also go to {})",
+            self.0,
+            self.1.display()
+        )
     }
-    ensure!(platform.status.success(), "cannot probe {host}");
-    let out = String::from_utf8(platform.stdout)?;
-    let (os, arch) = match out.trim() {
+}
+impl std::error::Error for NoBuild {}
+/// From the output of `uname -sm`.
+pub fn platform(uname: &str) -> Option<(&'static str, &'static str)> {
+    Some(match uname.trim() {
         "Linux x86_64" => ("linux", "x86_64"),
         "Linux aarch64" => ("linux", "aarch64"),
         "Darwin arm64" => ("macos", "aarch64"),
         "Darwin x86_64" => ("macos", "x86_64"),
-        other => bail!("unsupported worker platform {other}"),
-    };
+        _ => return None,
+    })
+}
+// A release archive has every platform's build in workers/, and installing it
+// keeps them by the digest of the build they came with. Those always match,
+// so they go before one that somebody put into the state directory.
+fn build_for(home: &Path, os: &str, arch: &str) -> Result<PathBuf> {
+    let exe = env::current_exe()?.canonicalize()?;
+    if os == env::consts::OS && arch == env::consts::ARCH {
+        return Ok(exe);
+    }
+    let name = format!("{os}-{arch}");
+    let dir = exe.parent().context("no program folder")?;
+    let own = home.join("workers").join(&name).join("cfleet");
+    [
+        Some(dir.join("workers").join(&name).join("cfleet")),
+        install::workers(&exe).map(|p| p.join(&name).join("cfleet")),
+        Some(own.clone()),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| p.is_file())
+    .ok_or_else(|| NoBuild(name, own).into())
+}
+pub fn prepare(home: &Path, host: &str, mirror: &str, expected_os: &str) -> Result<String> {
+    let answer = files::ssh_open(host).arg("uname -sm").output()?;
+    if answer.status.code() == Some(255) {
+        return Err(Offline.into());
+    }
+    ensure!(answer.status.success(), "cannot probe {host}");
+    let out = String::from_utf8(answer.stdout)?;
+    let (os, arch) =
+        platform(&out).with_context(|| format!("unsupported worker platform {}", out.trim()))?;
     ensure!(
         os == expected_os,
         "{host} reports {os}, expected {expected_os}"
     );
-    let local = if os == env::consts::OS && arch == env::consts::ARCH {
-        env::current_exe()?
-    } else {
-        home.join("workers")
-            .join(format!("{os}-{arch}"))
-            .join("cfleet")
-    };
-    let sum = files::digest(&local)
-        .with_context(|| format!("need a worker build at {}", local.display()))?;
+    let local = build_for(home, os, arch)?;
+    let sum = files::digest(&local)?;
     let bin = format!(".cache/cfleet/bin/{sum}");
     let check = format!(
         "umask 077 && mkdir -p .cache/cfleet/bin .cache/cfleet/incoming .cache/cfleet/mirrors/{mirror} .cache/cfleet/inputs/{mirror} && if test -x {bin}; then echo ready; else echo upload; fi"

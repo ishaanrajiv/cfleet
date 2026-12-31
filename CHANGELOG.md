@@ -1,0 +1,14 @@
+# Changes
+
+Versions follow [semantic versioning](https://semver.org). Before 1.0, a minor version may change commands or settings, and says so here.
+
+Use builds of one version on all sides. `cfleet` sends its own build to the other machines, so updating the coordinator is enough.
+
+## Unreleased
+
+The first public version.
+
+- Run commands on Linux and macOS machines over SSH, with one queue, thread budgets, owner reservations and a record of every job.
+- `cfleet add` checks a machine and adds it. `cfleet doctor` checks all of them and says how to fix what fails.
+- `cfleet guide` prints instructions for agents.
+- Release archives for four platforms, each with the builds for the others.

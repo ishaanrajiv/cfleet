@@ -1,9 +1,11 @@
 ---
 name: cfleet
-description: Submit trusted, restartable jobs to a configured Compute Fleet pool and inspect placement or results.
+description: Run builds, tests and other heavy commands across the user's own machines with `cfleet`, and set it up. Use when a project has a cfleet.toml, when the user mentions cfleet, or when they ask to add a machine to it.
 ---
 
-Use only when the user has configured Compute Fleet for the project. Read the project's instructions and inspect `cfleet.toml` before sending files. Preserve the user's existing machine and resource restrictions.
+If `cfleet` isn't installed, or there is no `~/.config/cfleet/machines.toml` or `cfleet.toml` yet, follow `cfleet guide setup`. Don't set it up unasked. When something fails that worked before, run `cfleet doctor --json` first: each failed check has its `fix`.
+
+Otherwise use it only where the user has configured it for the project. Read the project's instructions and inspect `cfleet.toml` before sending files. Preserve the user's existing machine and resource restrictions.
 
 - Start with `cfleet where run <lane> '<command>' --json`. This predicts admission from coordinator state. Check the actual job with `cfleet status --json`.
 - Use `cfleet run <lane> '<command>'` for portable work and `cfleet mac <lane> '<command>'` for work requiring macOS. Use different lanes for independent jobs. Provide `{threads}` to the build tool. Put results in `out/`.

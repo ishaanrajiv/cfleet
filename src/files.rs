@@ -313,7 +313,11 @@ pub fn snapshot(
         .unwrap_or(Path::new("."))
         .canonicalize()?;
     ensure!(!parent.starts_with(root), "stage outside the source tree");
-    ensure!(!dest.try_exists()?, "destination must be new");
+    ensure!(
+        !dest.try_exists()?,
+        "{} already exists. Delete it or name a new folder",
+        dest.display()
+    );
     let mut store = Store::open(home, root, parent.starts_with(home.canonicalize()?))?;
     let tmp = tempfile::tempdir_in(&parent)?;
     if let Some(paths) = p.lanes.get(lane) {
@@ -413,6 +417,24 @@ fn rsync() -> Result<Command> {
 }
 // Prefer an installed rsync 3 to the one that comes with macOS, which also works.
 const REMOTE_RSYNC: &str = "PATH=/opt/homebrew/bin:/usr/local/bin:$PATH rsync";
+
+/// Entries of `skip` that keep nothing back: misspelled, a pattern, or not there.
+/// Compares names exactly, as the snapshot does, whatever the file system does.
+pub fn idle_skips(root: &Path, p: &Project) -> Vec<String> {
+    let there = |s: &str| {
+        let mut dir = root.to_owned();
+        s.trim_matches('/').split('/').all(|part| {
+            let found = fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| e.file_name() == part);
+            dir.push(part);
+            found
+        })
+    };
+    p.skip.iter().filter(|s| !there(s)).cloned().collect()
+}
 
 /// `host`: the machine at the other end, if there is one. `mirror`: the lane
 /// there, whose last inputs are kept. Unchanged files are linked to them, not sent.

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Portable checks for a single Unix host. No inventory, SSH server or reference checkout required.
+# Portable checks for a single Unix host. No inventory or SSH server is needed.
 set -eu
 cd "$(dirname "$0")/.."
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"

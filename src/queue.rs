@@ -655,7 +655,7 @@ pub fn control(home: &Path, pool: &Pool, action: Action, as_json: bool) -> Resul
                             "enabled":m.enabled, "running":running.len(), "waiting":waiting,
                             "threads":running.iter().map(|j|j.threads).sum::<u32>(),
                             "capacity":m.threads,"mine":s.mine.get(n),
-                            "free":s.free.as_ref().is_some_and(|(k,_)|k==n)
+                            "preferred":s.free.as_ref().is_some_and(|(k,_)|k==n)
                         })
                     }).collect();
                 let jobs = s
@@ -836,7 +836,7 @@ pub fn control(home: &Path, pool: &Pool, action: Action, as_json: bool) -> Resul
                 if repeats {
                     data["again"] = totals["again"].clone()
                 }
-                if jobs {
+                if jobs || !as_json {
                     data["jobs"] = json!(rows)
                 }
                 if ends {

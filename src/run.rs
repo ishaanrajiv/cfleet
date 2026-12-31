@@ -570,6 +570,9 @@ impl Work<'_> {
                 let done = if beat()?.stop || worker::cancelled() {
                     return self.stopped_before_start(j, lease, sent.saturating_sub(start));
                 } else {
+                    if !j.quick {
+                        eprintln!("cfleet: running on {name}");
+                    }
                     worker::remote(host.zip(bin.as_deref()), &req, beat)
                 };
                 ran = now().saturating_sub(sent);

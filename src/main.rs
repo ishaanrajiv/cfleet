@@ -25,6 +25,7 @@ mod process;
 mod queue;
 mod report;
 mod run;
+mod setup;
 mod store;
 mod ticket;
 mod transfer;
@@ -36,9 +37,11 @@ use queue::*;
 #[command(
     name = "cfleet",
     version,
-    about = "Compute Fleet • schedule work across your own machines"
+    about = "Run builds, tests and other commands across your own machines",
+    after_help = "To set up: cfleet init, cfleet add <ssh-name>, cfleet doctor.\nAgents: read `cfleet guide setup` before setting up and `cfleet guide` before submitting work."
 )]
 struct Cli {
+    /// Print one JSON document instead of text
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -46,79 +49,110 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
-    /// Create a local-only inventory. Add a project manifest with --project.
+    /// Start the list of machines, with this one in it
     Init {
+        /// Create cfleet.toml for the project in this folder instead
         #[arg(long)]
         project: bool,
     },
-    /// Validate this inventory and local prerequisites without contacting workers
-    Doctor,
+    /// Add a machine you can reach with ssh. Checks it first
+    Add(setup::Add),
+    /// Check this machine and every other one, and say how to fix what fails
+    Doctor {
+        /// Only this machine
+        machine: Option<String>,
+        /// Don't contact other machines
+        #[arg(long)]
+        local: bool,
+    },
+    /// Print instructions for agents
+    Guide {
+        #[arg(value_parser=["use","setup"],default_value="use")]
+        topic: String,
+    },
     /// Run an argv in the current directory, subject to the local queue
     Here(Here),
-    /// Queue a command in an existing directory without sending project files
+    /// Run a command in a folder that exists on a machine, without sending files
     Queue(Direct),
-    /// Run a shell command on an eligible machine in an isolated project mirror
+    /// Run a shell command on any machine with room, in its own copy of the project
     Run(Task),
-    /// Restrict a run to macOS
+    /// Like run, but only on Macs
     Mac(Task),
-    /// Predict placement without submitting work
+    /// Say where a job would go and how long it would wait, without running it
     Where {
         #[command(subcommand)]
         kind: Plan,
     },
-    /// Show queue positions and reservations
+    /// Show the machines, and what runs and waits
     Status {
-        /// Query all enabled workers for live CPU, memory and power readings
+        /// Ask the machines for their load, memory and power now
         #[arg(long)]
         probe: bool,
+        /// Only this machine
         machine: Option<String>,
+        /// Also show who runs each job
         #[arg(long)]
         threads: bool,
     },
-    /// Reserve a machine for its owner, optionally with a hard deadline
+    /// Keep new jobs off a machine, because you need it
     Mine(Mine),
-    /// Prefer one machine until the preference expires
+    /// Send jobs to one machine first, for a while. `free auto` ends it
     Free {
+        /// Which machine, or auto
         machine: Option<String>,
+        /// For how long
         #[arg(long, default_value_t = 12.0)]
         hours: f64,
     },
-    /// Prefer other machines for this project
+    /// Keep this project's jobs off a machine, for a while
     Avoid {
+        /// Which machine. Without one, say what holds now
         machine: Option<String>,
+        /// End it
         #[arg(long)]
         off: bool,
+        /// For how long
         #[arg(long, default_value_t = 2.0)]
         hours: f64,
+        /// Why, for the others who see it
         #[arg(long)]
         why: Option<String>,
     },
-    /// Summarize completed attempts
+    /// Show what ran, where, for how long and how it ended
     Ledger {
+        /// How many hours back
         #[arg(default_value_t = 24.0)]
         hours: f64,
+        /// List every job. Text output always does
         #[arg(long)]
         jobs: bool,
+        /// Count how jobs ended
         #[arg(long)]
         ends: bool,
+        /// Count why jobs had to be on one machine
         #[arg(long)]
         reasons: bool,
+        /// Count which files jobs had
         #[arg(long)]
         files: bool,
+        /// Count jobs that ran again unchanged
         #[arg(long)]
         repeats: bool,
+        /// Only this machine
         #[arg(long)]
         machine: Option<String>,
     },
-    /// Show working-tree overrides for a lane
+    /// Show the paths a lane takes from the working tree, if cfleet.toml lists any
     Lane {
         lane: String,
         #[arg(long)]
         root: Option<PathBuf>,
     },
-    /// Create a snapshot in a new directory
+    /// Copy what a job would be sent into a new folder, to look at or to run --from
     Stage {
+        /// The lane whose files to take
         lane: String,
+        /// Where to put them: a new folder outside the project
         dest: PathBuf,
         /// With an explicit project root in place of the lane, select the source
         #[arg(value_parser=["all","own"])]
@@ -128,9 +162,9 @@ enum Action {
         #[arg(long, value_delimiter = ' ')]
         also: Vec<String>,
     },
-    /// Retry unfinished result transfers
+    /// Bring back results that didn't arrive
     Fetch { lane: String },
-    /// Activate this build, roll back or remove its managed launcher
+    /// Install this program for your account, go back a version or uninstall
     Install(install::Install),
     /// List installed builds and the active version
     Version {
@@ -176,43 +210,63 @@ struct Direct {
     /// Owner's explicit permission for this job to use one reserved machine
     #[arg(long)]
     allowed: Option<String>,
+    /// Name of the machine, as in `cfleet status`
     machine: String,
+    /// Project name to queue it under
     #[arg(long, default_value = "manual")]
     repo: String,
+    /// Your copy of the project on the machine, by any name. The same name again reuses its build files
     #[arg(long, default_value = "default")]
     lane: String,
+    /// Folder to run in
     #[arg(long, default_value = ".")]
     dir: PathBuf,
+    /// What to call it in the queue, in place of the command
     #[arg(long)]
     label: Option<String>,
+    /// Who runs it, for `status --threads`
     #[arg(long)]
     who: Option<String>,
+    /// NAME=value for the job. May be repeated
     #[arg(long)]
     env: Vec<String>,
+    /// Most threads it can use. It may start with half, and {threads} in the command becomes the number
     #[arg(short = 't', long, default_value_t = 4)]
     threads: u32,
+    /// Go ahead of other waiting jobs, for a result somebody waits for now
     #[arg(long)]
     owner: bool,
+    /// Wait until the machine is empty and keep it so, for timings
     #[arg(long)]
     alone: bool,
+    /// It surely draws nothing, so it need not wait for a graphics place
     #[arg(long)]
     no_gpu: bool,
+    /// No other graphics job beside it
     #[arg(long)]
     gpu_alone: bool,
+    /// A look at existing files: no queue, nothing sent, 20 seconds at most
     #[arg(long)]
     quick: bool,
-    #[arg(long)]
+    /// Start on a machine that is on battery, too
+    #[arg(long = "on-battery", alias = "lid-ok")]
     lid_ok: bool,
+    /// Start only while nobody uses the machine
     #[arg(long)]
     when_away: bool,
+    /// Shell command that pauses the project's jobs there while it succeeds
     #[arg(long)]
     pause_rule: Option<String>,
+    /// Prefix of another tool's lock files to respect
     #[arg(long)]
     old_locks: Option<String>,
+    /// Stop it after this many seconds
     #[arg(long)]
     limit: Option<u64>,
+    /// normal: don't step back while the owner is active
     #[arg(long,default_value="auto",value_parser=["auto","normal"])]
     priority: String,
+    /// Program and arguments, or one shell command in quotes
     #[arg(required = true, last = true)]
     command: Vec<String>,
 }
@@ -224,28 +278,40 @@ struct Here {
     /// Owner's explicit permission for this job to use one reserved machine
     #[arg(long)]
     allowed: Option<String>,
+    /// Most threads it can use. It may start with half, and {threads} in the command becomes the number
     #[arg(short = 't', long, default_value_t = 6)]
     threads: u32,
+    /// What to call it in the queue
     #[arg(short = 'w', long)]
     what: Option<String>,
+    /// Project name to queue it under
     #[arg(short = 'p', long)]
     project: Option<String>,
+    /// It surely draws nothing, so it need not wait for a graphics place
     #[arg(long, conflicts_with = "kind")]
     no_gpu: bool,
+    /// Say whether it uses the graphics, in place of the project's rules
     #[arg(long,value_parser=["cpu","gpu"])]
     kind: Option<String>,
-    #[arg(long)]
+    /// Start on a machine that is on battery, too
+    #[arg(long = "on-battery", alias = "lid-ok")]
     lid_ok: bool,
+    /// Start only while nobody uses the machine
     #[arg(long)]
     when_away: bool,
+    /// A look at existing files: no queue, nothing sent, 20 seconds at most
     #[arg(long,conflicts_with_all=["alone","when_away"])]
     quick: bool,
+    /// normal: don't step back while the owner is active
     #[arg(long,default_value="auto",value_parser=["auto","normal"])]
     priority: String,
+    /// Go ahead of other waiting jobs, for a result somebody waits for now
     #[arg(long, alias = "first")]
     owner: bool,
+    /// Wait until the machine is empty and keep it so, for timings
     #[arg(long)]
     alone: bool,
+    /// Program and arguments, not a shell line
     #[arg(required = true, last = true)]
     argv: Vec<String>,
 }
@@ -257,60 +323,87 @@ struct Task {
     /// Owner's explicit permission for this job to use one reserved machine
     #[arg(long)]
     allowed: Option<String>,
+    /// A look at existing files: no queue, nothing sent, 20 seconds at most
     #[arg(long,env="CFLEET_QUICK",value_parser=clap::builder::BoolishValueParser::new(),conflicts_with_all=["alone","away","when_away"])]
     quick: bool,
+    /// With --alone: wait up to 30 minutes until nobody uses the machine
     #[arg(long, env = "CFLEET_AWAY",value_parser=clap::builder::BoolishValueParser::new(), requires = "alone")]
     away: bool,
+    /// Start only while nobody uses the machine
     #[arg(long, env = "CFLEET_WHEN_AWAY",value_parser=clap::builder::BoolishValueParser::new())]
     when_away: bool,
-    #[arg(long, env = "CFLEET_LID_OK",value_parser=clap::builder::BoolishValueParser::new())]
+    /// Start on a machine that is on battery, too
+    #[arg(long="on-battery",alias="lid-ok", env = "CFLEET_LID_OK",value_parser=clap::builder::BoolishValueParser::new())]
     lid_ok: bool,
+    /// normal: don't step back while the owner is active
     #[arg(long,env="CFLEET_PRIORITY",default_value="auto",value_parser=["auto","normal"])]
     priority: String,
+    /// Stop it after this many seconds
     #[arg(long)]
     limit: Option<u64>,
+    /// Your copy of the project on the machine, by any name. The same name again reuses its build files
     lane: String,
+    /// Most threads it can use. It may start with half, and {threads} in the command becomes the number
     #[arg(short = 't', long, default_value_t = 6, env = "CFLEET_WANT")]
     threads: u32,
+    /// Run it on this machine only
     #[arg(long, env = "CFLEET_ON")]
     on: Option<String>,
+    /// Why it has to be that machine, for the record
     #[arg(long, requires = "on", env = "CFLEET_WHY")]
     why: Option<String>,
+    /// Tools or systems it needs, such as rust,macos
     #[arg(long, value_delimiter = ',', env = "CFLEET_NEEDS")]
     needs: Vec<String>,
+    /// Go ahead of other waiting jobs, for a result somebody waits for now
     #[arg(long, env = "CFLEET_OWNER",value_parser=clap::builder::BoolishValueParser::new())]
     owner: bool,
+    /// Wait until the machine is empty and keep it so, for timings
     #[arg(long, env = "CFLEET_ALONE",value_parser=clap::builder::BoolishValueParser::new())]
     alone: bool,
+    /// It needs an NVIDIA card
     #[arg(long, env = "CFLEET_CUDA",value_parser=clap::builder::BoolishValueParser::new())]
     cuda: bool,
+    /// It surely draws nothing, so it need not wait for a graphics place
     #[arg(long, conflicts_with = "kind", env = "CFLEET_NOGPU",value_parser=clap::builder::BoolishValueParser::new())]
     no_gpu: bool,
+    /// Say whether it uses the graphics, in place of the project's rules
     #[arg(long,value_parser=["cpu","gpu"],env="CFLEET_KIND")]
     kind: Option<String>,
+    /// NAME=value for the job. May be repeated
     #[arg(long)]
     env: Vec<String>,
+    /// More paths to send for a lane that lists its paths
     #[arg(long, value_delimiter = ' ', env = "CFLEET_ALSO")]
     also: Vec<String>,
+    /// The project's folder (by default found from here up)
     #[arg(long)]
     root: Option<PathBuf>,
+    /// Send this snapshot, made by `cfleet stage`
     #[arg(long, env = "CFLEET_FROM")]
     from: Option<PathBuf>,
+    /// Bring back everything in out/, not only what changed
     #[arg(long,value_parser=["all"],env="CFLEET_FETCH")]
     fetch: Option<String>,
+    /// One shell command, in quotes
     command: String,
     #[arg(hide = true)]
     words: Vec<String>,
 }
 #[derive(Args)]
 struct Mine {
+    /// Which machine (by default this one)
     machine: Option<String>,
+    /// Give it back early
     #[arg(long,conflicts_with_all=["now","delay"])]
     off: bool,
+    /// Also stop what runs there, within seconds
     #[arg(long, conflicts_with = "delay")]
     now: bool,
+    /// Theirs after this long at the latest, such as 10m. Jobs that end in time go on
     #[arg(long="in",value_parser=duration)]
     delay: Option<u64>,
+    /// For how long
     #[arg(long, default_value_t = 2.0)]
     hours: f64,
 }
@@ -336,6 +429,33 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+fn staged(root: &Path, p: &Project, files: &Map<PathBuf, String>, dest: &Path, as_json: bool) {
+    let idle = files::idle_skips(root, p);
+    if as_json {
+        let bytes: u64 = files
+            .keys()
+            .filter_map(|f| dest.join(f).symlink_metadata().ok())
+            .map(|m| m.len())
+            .sum();
+        output(
+            json!({"folder":dest,"bytes":bytes,"files":files.keys().collect::<Vec<_>>(),
+                "skipped":p.skip.iter().filter(|s| !idle.contains(s)).collect::<Vec<_>>(),
+                "skip_matches_nothing":idle}),
+            true,
+        )
+    } else {
+        eprintln!("cfleet: {} files are in {}", files.len(), dest.display());
+        for s in &p.skip {
+            if idle.contains(s) {
+                eprintln!(
+                    "cfleet: WARNING: skip has {s:?}, and there is nothing of that name here, so it kept nothing back"
+                )
+            } else {
+                eprintln!("cfleet: left out by skip: {s}")
+            }
+        }
+    }
 }
 fn output(data: Value, as_json: bool) {
     if as_json {
@@ -407,6 +527,10 @@ fn entry() -> Result<i32> {
         install::info(prefix, json)?;
         return Ok(0);
     }
+    if let Action::Guide { topic } = action {
+        setup::guide(&topic);
+        return Ok(0);
+    }
     if let Action::Install(opts) = action {
         install::apply(opts)?;
         return Ok(0);
@@ -421,7 +545,10 @@ fn entry() -> Result<i32> {
     }
     let home = home()?;
     if let Action::Init { project } = action {
-        return init(&home, project);
+        return init(&home, project, json);
+    }
+    if let Action::Add(a) = action {
+        return setup::add(&home, a, json);
     }
     let pool = Pool::load(&home)?;
     if let Some(host) = &pool.coordinator
@@ -462,22 +589,8 @@ fn entry() -> Result<i32> {
     }
     match action {
         Action::Ticket => return ticket::serve(&home, &pool),
-        Action::Doctor => {
-            for name in ["rsync", "git", "ssh"] {
-                ensure!(
-                    Command::new(name)
-                        .arg(if name == "ssh" { "-V" } else { "--version" })
-                        .output()
-                        .with_context(|| format!("check {name}"))?
-                        .status
-                        .success(),
-                    "{name} unavailable"
-                );
-            }
-            output(
-                json!({"ok":true,"machines":pool.machine.keys().collect::<Vec<_>>(),"remote_probed":false}),
-                json,
-            )
+        Action::Doctor { machine, local } => {
+            return setup::doctor(&home, &pool, machine, local, json);
         }
         Action::Queue(q) => return run::direct(&home, &pool, q),
         Action::Here(h) => return run::here(&home, &pool, h),
@@ -528,14 +641,26 @@ fn entry() -> Result<i32> {
                     !home.canonicalize()?.starts_with(&root),
                     "CFLEET_HOME must be outside the project"
                 );
-                files::snapshot(&home, &root, &p, "stage", &also, &dest)?;
+                staged(
+                    &root,
+                    &p,
+                    &files::snapshot(&home, &root, &p, "stage", &also, &dest)?,
+                    &dest,
+                    json,
+                );
             } else {
                 let (root, p) = Project::load(None)?;
                 ensure!(
                     !home.canonicalize()?.starts_with(&root),
                     "CFLEET_HOME must be outside the project"
                 );
-                files::snapshot(&home, &root, &p, &lane, &also, &dest)?;
+                staged(
+                    &root,
+                    &p,
+                    &files::snapshot(&home, &root, &p, &lane, &also, &dest)?,
+                    &dest,
+                    json,
+                );
             }
         }
         Action::Fetch { lane } => {
