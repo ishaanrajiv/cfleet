@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/logo/mark-dark.svg">
+  <img src="docs/logo/mark-light.svg" width="96" alt="The cfleet logo: a boat whose sail is a stack of servers, the top one lit">
+</picture>
+
 # cfleet
 
 **Run builds, tests and other commands across your own machines.** Say it *sea fleet*. The C is for compute.
