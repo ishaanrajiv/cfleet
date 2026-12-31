@@ -311,7 +311,7 @@ fn direct_job(
             if worker::cancelled() {
                 return Ok(worker::cancel_code());
             }
-            eprintln!("cfleet: coordinator unavailable. No local work started.");
+            fault("coordinator unavailable. No local work started.");
             return Ok(75);
         };
         job.allowed = None;
@@ -394,7 +394,7 @@ fn direct_job(
             && let Some(session) = ticket.take()
             && let Err(e) = session.finish(&end)
         {
-            eprintln!("cfleet: coordinator receipt unavailable ({e:#})")
+            fault(&format!("coordinator receipt unavailable ({e:#})"))
         }
         if end.how != "held" {
             lease.record(direct_record(job.clone(), &end))?;
@@ -545,7 +545,7 @@ impl Work<'_> {
         let mut fetched = 0;
         let end = match uploaded {
             Err(e) => {
-                eprintln!("cfleet: {name}: {e:#}");
+                fault(&format!("{name}: {e:#}"));
                 if e.is::<worker::Offline>() {
                     End::new(75, "offline")
                 } else {
@@ -558,7 +558,7 @@ impl Work<'_> {
                     && !j.quick
                     && let Err(e) = files::assets(self.home, &self.project, machine, false)
                 {
-                    eprintln!("cfleet: {e}")
+                    fault(&format!("{e}"))
                 }
                 let estimate = if lease.nested() {
                     None
@@ -577,7 +577,7 @@ impl Work<'_> {
                 };
                 ran = now().saturating_sub(sent);
                 if let Err(e) = &done {
-                    eprintln!("cfleet: {name}: {e:#}")
+                    fault(&format!("{name}: {e:#}"))
                 }
                 let receipt = files::Receipt {
                     key,
@@ -598,7 +598,7 @@ impl Work<'_> {
                         }
                         Err(e) => {
                             if i == 2 {
-                                eprintln!("cfleet: {e:#}")
+                                fault(&format!("{e:#}"))
                             } else {
                                 thread::sleep(Duration::from_millis(150))
                             }
@@ -609,7 +609,7 @@ impl Work<'_> {
                     && !j.quick
                     && let Err(e) = files::assets(self.home, &self.project, machine, true)
                 {
-                    eprintln!("cfleet: {e}")
+                    fault(&format!("{e}"))
                 }
                 fetched = now().saturating_sub(before);
                 let end = result.unwrap_or_else(|| {
@@ -823,10 +823,14 @@ pub fn task(
         if matches!(end.how.as_str(), "lost" | "disconnected") {
             let machine = job.machine.as_ref().unwrap();
             if !pool.machine[machine].leaves {
-                eprintln!("cfleet: connection to {machine} lost. Job will not be replayed.");
+                fault(&format!(
+                    "connection to {machine} lost. Job will not be replayed."
+                ));
                 return Ok(255);
             }
-            eprintln!("cfleet: connection to {machine} lost. Retrying this restartable job.");
+            fault(&format!(
+                "connection to {machine} lost. Retrying this restartable job."
+            ));
         }
         if end.how == "lost" {
             // With no completion acknowledgement the old worker can still
@@ -851,7 +855,7 @@ pub fn task(
                 if offline.len() == job.eligible.len()
                     && start.elapsed().as_secs() >= pool.offline_wait_secs.unwrap_or(180)
                 {
-                    eprintln!("cfleet: no eligible worker answered");
+                    fault("no eligible worker answered");
                     return Ok(75);
                 }
             }

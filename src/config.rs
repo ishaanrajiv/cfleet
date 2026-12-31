@@ -11,6 +11,16 @@ pub fn home() -> Result<PathBuf> {
     ensure!(dir.is_absolute(), "CFLEET_HOME must be absolute");
     Ok(dir)
 }
+/// Another name project settings may have, from machines.toml.
+static OTHER_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// The settings file in this very folder. cfleet.toml wins.
+pub fn manifest(dir: &Path) -> Option<PathBuf> {
+    ["cfleet.toml"]
+        .into_iter()
+        .chain(OTHER_NAME.get().map(String::as_str))
+        .map(|name| dir.join(name))
+        .find(|path| path.is_file())
+}
 pub fn mkdir(path: &Path) -> Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
@@ -80,6 +90,7 @@ pub fn valid(name: &str) -> Result<()> {
 pub struct Pool {
     pub coordinator: Option<String>,
     pub offline_wait_secs: Option<u64>,
+    pub project_file: Option<String>,
     pub local: String,
     pub machine: Map<String, Machine>,
 }
@@ -130,13 +141,23 @@ impl Pool {
     pub fn load(dir: &Path) -> Result<Self> {
         let raw = fs::read_to_string(dir.join("machines.toml"))
             .context("read machines.toml (run cfleet init first)")?;
-        Self::parse(&raw)
+        let pool = Self::parse(&raw)?;
+        if let Some(name) = &pool.project_file {
+            let _ = OTHER_NAME.set(name.clone());
+        }
+        Ok(pool)
     }
     pub fn parse(raw: &str) -> Result<Self> {
         let pool: Self = toml::from_str(raw)?;
         pool.check(&pool.local)?;
         if let Some(host) = &pool.coordinator {
             ensure!(ssh_alias(host), "invalid coordinator SSH alias");
+        }
+        if let Some(name) = &pool.project_file {
+            ensure!(
+                name.ends_with(".toml") && !name.contains('/'),
+                "project_file is a file name that ends with .toml"
+            );
         }
         let mut hosts = std::collections::BTreeSet::new();
         for (name, m) in &pool.machine {
@@ -243,11 +264,12 @@ impl Project {
     pub fn load(root: Option<&Path>) -> Result<(PathBuf, Self)> {
         let cwd = env::current_dir()?;
         let root = root.unwrap_or(&cwd).canonicalize()?;
-        let root = root
+        let (root, file) = root
             .ancestors()
-            .find(|d| d.join("cfleet.toml").is_file())
+            .find_map(|d| Some((d, manifest(d)?)))
             .context("no cfleet.toml in this project")?;
-        let mut p: Self = toml::from_str(&fs::read_to_string(root.join("cfleet.toml"))?)?;
+        let mut p: Self = toml::from_str(&fs::read_to_string(&file)?)
+            .with_context(|| format!("read {}", file.display()))?;
         valid(&p.name)?;
         // What is written another way would match nothing, and be sent.
         for s in &mut p.skip {

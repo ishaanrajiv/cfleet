@@ -211,6 +211,43 @@ fn success(o: Output) -> String {
     String::from_utf8(o.stdout).unwrap()
 }
 #[test]
+fn another_project_file_and_kept_errors() {
+    let l = Lab::new();
+    let settings = l.dir.join("state/machines.toml");
+    fs::rename(l.project.join("cfleet.toml"), l.project.join("old.toml")).unwrap();
+    assert!(!l.cmd(&["lane", "x"]).output().unwrap().status.success());
+    assert!(
+        !l.cmd(&["run", "x", "--no-such-option", "true"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let kept = fs::read_to_string(settings.with_file_name("errors.jsonl")).unwrap();
+    let kept: Vec<Value> = kept
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(kept.len(), 2);
+    assert!(
+        kept[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no cfleet.toml")
+    );
+    assert!(
+        kept[1]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--no-such-option")
+    );
+    let old = fs::read_to_string(&settings).unwrap();
+    fs::write(&settings, format!("project_file = 'old.toml'\n{old}")).unwrap();
+    assert!(l.cmd(&["lane", "x"]).output().unwrap().status.success());
+    fs::write(l.project.join("cfleet.toml"), "name = 5").unwrap();
+    assert!(!l.cmd(&["lane", "x"]).output().unwrap().status.success());
+}
+#[test]
 fn isolated_initialization() {
     let l = Lab::new();
     l.ok(&["doctor"]);
