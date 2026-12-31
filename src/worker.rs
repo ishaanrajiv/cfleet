@@ -59,6 +59,9 @@ pub struct End {
     pub cpu_ms: u64,
     #[serde(default)]
     pub paused_ms: u64,
+    /// How many simulators `cpu_ms` includes. Absent: nobody looked for any.
+    #[serde(default)]
+    pub simulators: Option<u32>,
     #[serde(default)]
     pub reading: Option<limits::Reading>,
     pub code: i32,
@@ -70,6 +73,7 @@ impl End {
             peak_mb: 0,
             cpu_ms: 0,
             paused_ms: 0,
+            simulators: None,
             reading: None,
             code,
             how: how.into(),
@@ -320,6 +324,12 @@ pub fn execute(
     let mut sample = Instant::now();
     let mut paused = None::<Instant>;
     let mut paused_ms = 0;
+    let count = cfg!(target_os = "macos") && !req.policy.quick;
+    let mut simulators = vitals::Simulators::default();
+    if count {
+        simulators.look(leader)
+    }
+    let mut looked = Instant::now();
     let mut end = loop {
         if lifetime::exited(child.id())? {
             drop(guard);
@@ -337,6 +347,10 @@ pub fn execute(
         {
             limits::sample_busy(base);
             sample = Instant::now();
+        }
+        if count && looked.elapsed().as_secs() >= 4 {
+            simulators.look(leader);
+            looked = Instant::now();
         }
         let check = poll();
         if let Ok(p) = &check {
@@ -431,6 +445,14 @@ pub fn execute(
                 + i64::from((u.ru_utime.tv_usec + u.ru_stime.tv_usec) as i32) / 1000)
                 as u64;
         }
+    }
+    if !req.policy.quick {
+        if count {
+            simulators.look(leader)
+        }
+        let (n, cpu_ms) = simulators.total();
+        end.simulators = Some(n);
+        end.cpu_ms += cpu_ms;
     }
     Ok(end)
 }

@@ -284,6 +284,22 @@ struct Process {
     /// Seconds of CPU time, with that of children that ended
     cpu: f64,
     memory: u64,
+    /// macOS: the simulators it names, by their identifiers
+    names: BTreeSet<String>,
+    /// macOS: it is the first process of a simulator
+    simulator: bool,
+}
+/// Identifiers as simctl writes them: 1230571E-04B1-44E0-8336-5C59BB7A18A1.
+fn identifiers(text: &str) -> BTreeSet<String> {
+    text.split(|c: char| !c.is_ascii_hexdigit() && c != '-')
+        .filter(|s| {
+            s.len() == 36
+                && s.bytes()
+                    .enumerate()
+                    .all(|(i, b)| (b == b'-') == matches!(i, 8 | 13 | 18 | 23))
+        })
+        .map(str::to_ascii_uppercase)
+        .collect()
 }
 fn clock(text: &str) -> Option<f64> {
     text.split(':')
@@ -311,12 +327,19 @@ fn processes() -> Vec<Process> {
                     group: f[2].parse().ok()?,
                     cpu: ticks / hertz,
                     memory: f.get(21)?.parse::<u64>().ok()? * page,
+                    names: BTreeSet::new(),
+                    simulator: false,
                 })
             })
             .collect();
     }
-    capture("ps", &["-A", "-S", "-o", "pid=,ppid=,pgid=,rss=,time="])
-        .lines()
+    listed(&capture(
+        "ps",
+        &["-A", "-S", "-ww", "-o", "pid=,ppid=,pgid=,rss=,time=,args="],
+    ))
+}
+fn listed(text: &str) -> Vec<Process> {
+    text.lines()
         .filter_map(|line| {
             let f: Vec<&str> = line.split_whitespace().collect();
             Some(Process {
@@ -325,17 +348,81 @@ fn processes() -> Vec<Process> {
                 group: f.get(2)?.parse().ok()?,
                 memory: f.get(3)?.parse::<u64>().ok()? * 1024,
                 cpu: clock(f.get(4)?)?,
+                names: identifiers(line),
+                simulator: f.get(5).is_some_and(|s| s.ends_with("launchd_sim")),
             })
         })
         .collect()
 }
-fn usage(base: &Path) -> Map<String, (f64, Usage)> {
+/// The first processes of the simulators that these processes name. macOS starts a
+/// simulator for them, outside their own tree, so nothing else tells whose it is.
+fn simulators(table: &[Process], ours: &BTreeSet<i32>, known: &mut BTreeSet<String>) -> Vec<i32> {
+    for p in table.iter().filter(|p| ours.contains(&p.pid)) {
+        known.extend(p.names.iter().cloned());
+    }
+    table
+        .iter()
+        .filter(|p| p.simulator && !p.names.is_disjoint(known))
+        .map(|p| p.pid)
+        .collect()
+}
+fn cpu(table: &[Process], pids: &BTreeSet<i32>) -> f64 {
+    table
+        .iter()
+        .filter(|p| pids.contains(&p.pid))
+        .map(|p| p.cpu)
+        .sum()
+}
+fn rows(table: &[Process]) -> Vec<(i32, i32, i32)> {
+    table.iter().map(|p| (p.pid, p.parent, p.group)).collect()
+}
+/// What the simulators of one job have used, by looking now and then.
+#[derive(Default)]
+pub struct Simulators {
+    known: BTreeSet<String>,
+    /// Those that ran before the job did, and what they had used by then
+    before: Option<Map<i32, f64>>,
+    used: Map<i32, f64>,
+}
+impl Simulators {
+    pub fn look(&mut self, leader: i32) {
+        self.add(&processes(), leader)
+    }
+    fn add(&mut self, table: &[Process], leader: i32) {
+        let rows = rows(table);
+        let all = |pid| cpu(table, &process::members(&rows, pid));
+        self.before.get_or_insert_with(|| {
+            table
+                .iter()
+                .filter(|p| p.simulator)
+                .map(|p| (p.pid, all(p.pid)))
+                .collect()
+        });
+        let ours = process::members(&rows, leader);
+        for pid in simulators(table, &ours, &mut self.known) {
+            let used = self.used.entry(pid).or_default();
+            *used = used.max(all(pid));
+        }
+    }
+    /// How many there were, and their CPU time in milliseconds.
+    pub fn total(&self) -> (u32, u64) {
+        let before = |pid| self.before.as_ref().and_then(|b| b.get(pid)).unwrap_or(&0.);
+        let cpu: f64 = self
+            .used
+            .iter()
+            .map(|(pid, used)| (used - before(pid)).max(0.))
+            .sum();
+        (self.used.len() as u32, (cpu * 1000.) as u64)
+    }
+}
+fn usage(base: &Path, seen: &mut Map<String, Simulators>) -> Map<String, (f64, Usage)> {
     let marks = marks(base);
+    seen.retain(|key, _| marks.iter().any(|(k, _)| k == key));
     if marks.is_empty() {
         return Map::new();
     }
     let table = processes();
-    let rows: Vec<_> = table.iter().map(|p| (p.pid, p.parent, p.group)).collect();
+    let rows = rows(&table);
     marks
         .into_iter()
         .map(|(key, mark)| {
@@ -350,6 +437,9 @@ fn usage(base: &Path) -> Map<String, (f64, Usage)> {
                 sum.memory_bytes += p.memory;
                 sum.processes += 1;
             }
+            let own = seen.entry(key.clone()).or_default();
+            own.add(&table, mark.leader);
+            cpu += own.total().1 as f64 / 1000.;
             (key, (cpu, sum))
         })
         .collect()
@@ -809,6 +899,7 @@ pub struct Sampler {
     base: PathBuf,
     fixed: Fixed,
     old: Counters,
+    simulators: Map<String, Simulators>,
 }
 impl Sampler {
     /// `base`: where cfleet keeps its files on this machine.
@@ -817,16 +908,14 @@ impl Sampler {
             base,
             fixed: Fixed::new(),
             old: Counters::default(),
+            simulators: Map::new(),
         }
     }
     /// Rates cover the time since the last call, or half a second for the first.
     pub fn sample(&mut self, limits: &limits::Limits) -> Vitals {
         if self.old.at.is_none() {
-            self.old = self.count(
-                network(&self.fixed.ports).1,
-                disk(&self.base).1,
-                &usage(&self.base),
-            );
+            let jobs = usage(&self.base, &mut self.simulators);
+            self.old = self.count(network(&self.fixed.ports).1, disk(&self.base).1, &jobs);
             thread::sleep(Duration::from_millis(500));
         }
         // Ask for what the machine's own rules may leave out.
@@ -840,7 +929,7 @@ impl Sampler {
         let (mut disk, disk_count) = disk(&self.base);
         // Of the folder the jobs use, wherever this process was started.
         reading.disk = disk.available_bytes.map_or(reading.disk, |n| n >> 30);
-        let jobs = usage(&self.base);
+        let jobs = usage(&self.base, &mut self.simulators);
         let new = self.count(net_count, disk_count, &jobs);
         let secs = new
             .at
@@ -1043,6 +1132,36 @@ mod tests {
                 .unwrap()
                 .starts_with("lo")
         );
+    }
+    #[test]
+    fn a_job_answers_for_its_simulators() {
+        const OURS: &str = "1230571E-04B1-44E0-8336-5C59BB7A18A1";
+        const THEIRS: &str = "9930571E-04B1-44E0-8336-5C59BB7A18A2";
+        let table = |tool: &str, ours: &str, theirs: &str| {
+            listed(&format!(
+                "900010 1 900010 10 0:01.00 sh -c test\n\
+                 900011 900010 900010 10 0:02.00 {tool}\n\
+                 900020 1 900020 10 {ours} launchd_sim /d/Devices/{OURS}/data/x.plist\n\
+                 900021 900020 900021 10 0:03.00 /Applications/App\n\
+                 900030 1 900030 10 {theirs} launchd_sim /d/Devices/{THEIRS}/data/x.plist\n"
+            ))
+        };
+        let named = format!("xcodebuild -destination id={}", OURS.to_lowercase());
+        // It ran before the job did, and had used 10 + 3 seconds.
+        let mut s = Simulators::default();
+        s.add(&table("sleep 1", "0:10.00", "0:50.00"), 900010);
+        assert_eq!(s.total(), (0, 0));
+        s.add(&table(&named, "0:14.00", "1:50.00"), 900010);
+        assert_eq!(s.total(), (1, 4000));
+        // Named once is enough, and what was used stays used after it stops.
+        s.add(&table("sleep 1", "0:16.00", "1:50.00"), 900010);
+        s.add(&[], 900010);
+        assert_eq!(s.total(), (1, 6000));
+        // One that starts during the job counts from its start.
+        let mut s = Simulators::default();
+        s.add(&[], 900010);
+        s.add(&table(&named, "0:14.00", "0:50.00"), 900010);
+        assert_eq!(s.total(), (1, 17000));
     }
     #[test]
     fn this_machine_answers_and_a_job_is_told_apart() {
