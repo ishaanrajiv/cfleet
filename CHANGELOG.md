@@ -4,7 +4,7 @@ Versions follow [semantic versioning](https://semver.org). Before 1.0, a minor v
 
 Use builds of one version on all sides. `cfleet` sends its own build to the other machines, so updating the coordinator is enough.
 
-## Unreleased
+## 0.1.0 (2027-01-01)
 
 The first public version.
 
