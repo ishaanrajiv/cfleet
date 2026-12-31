@@ -34,7 +34,10 @@ fn table() -> Vec<(i32, i32, i32)> {
 }
 /// The leader, everything below it and everything still in its group or session.
 pub fn family(leader: i32) -> BTreeSet<i32> {
-    let rows = table();
+    members(&table(), leader)
+}
+/// The same, from a table of process, parent and group.
+pub fn members(rows: &[(i32, i32, i32)], leader: i32) -> BTreeSet<i32> {
     let mut found: BTreeSet<i32> = rows
         .iter()
         .filter(|(pid, _, group)| {
@@ -44,7 +47,7 @@ pub fn family(leader: i32) -> BTreeSet<i32> {
         .collect();
     loop {
         let before = found.len();
-        for (pid, parent, _) in &rows {
+        for (pid, parent, _) in rows {
             if found.contains(parent) {
                 found.insert(*pid);
             }

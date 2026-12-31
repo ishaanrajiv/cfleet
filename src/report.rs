@@ -58,8 +58,12 @@ pub fn present(data: &Value) -> bool {
                     "enabled"
                 };
                 println!(
-                    "{name:<16} {state:<10} {}/{} threads   {} running   {} waiting",
-                    m["threads"], m["capacity"], m["running"], m["queued"]
+                    "{name:<16} {:<6} {state:<10} {}/{} threads   {} running   {} waiting",
+                    text(&m["os"]),
+                    m["threads"],
+                    m["capacity"],
+                    m["running"],
+                    m["queued"]
                 );
                 if let Some(why) = m["problem"].as_str() {
                     println!("  {why}")

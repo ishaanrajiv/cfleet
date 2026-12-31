@@ -12,7 +12,7 @@ cfleet mac app 'swift build'       # on a Mac
 cfleet mine laptop                 # you need the laptop: no new jobs there for 2 hours
 ```
 
-- **Nothing to install on the other machines.** They need SSH and rsync. No server runs anywhere.
+- **Nothing to install on the other machines.** They need SSH and rsync. Nothing keeps running there.
 - **It keeps out of your way.** Jobs stay within a machine's threads, wait while a laptop is on battery, and leave when you want the machine back.
 - **Made for coding agents too.** Many agents can share the queue. Commands print JSON with `--json`, errors say how to fix them, and `cfleet guide` explains it all.
 
@@ -63,6 +63,7 @@ To read the installer first, download [install.sh](install.sh). To build from so
 | See what runs and waits | `cfleet status` |
 | Have a machine for yourself | `cfleet mine <machine>`, then `--off` to give it back |
 | See what ran, and where | `cfleet ledger` |
+| Build a dashboard on it | `cfleet serve`, see [the API](docs/api.md) |
 
 Name a lane after the task. Use different lanes for jobs that should run at the same time.
 
@@ -84,6 +85,7 @@ qos = "background"         # on a Mac: go easy while I use it
 ## More
 
 - [Reference](docs/configuration.md): every setting, resource limits, owner rules, versions and rollback
+- [API](docs/api.md): machines, load, connections and jobs as JSON, for dashboards and agents
 - [Security and privacy](SECURITY.md)
 - [Contributing](CONTRIBUTING.md) and [changes](CHANGELOG.md)
 - [What has been tested](docs/testing.md)

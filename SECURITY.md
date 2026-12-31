@@ -9,6 +9,12 @@
 - The project manifest is itself an input. Worker accounts retain pause commands by project name and evaluate them for other jobs. Restrict project configuration to trusted authors. Environment values supplied to a job reach its worker. Avoid secrets in arguments, labels, manifests, pin reasons and environment overrides. Local commands inherit the caller's environment.
 - Avoid side effects such as publishing or signing in restartable jobs. A connection failure can leave an unknown result. Inspect the worker before repeating a command whose completion is uncertain.
 
+## The API
+
+`cfleet serve` only reads, and only while you run it. It gives out machine names, their state and load, project and lane names, labels, reasons, and who submitted a job. It leaves out commands, output, files, environment values and network addresses. What it says about a failed connection can repeat a line from `ssh`, with the name or address you connect by.
+
+By default it listens on this machine alone, where every local account can reach it. `--token-file` asks for a token there, too. On any other address it always does, and creates one in `api-token` in the state directory. The connection isn't encrypted: across a network you don't trust, put it behind a VPN or a proxy with TLS. Pages from other sites can't read it, unless you name their origin with `--allow-origin`.
+
 ## Stored information
 
 The coordinator keeps copies of project inputs under `blobs/` for up to 14 days after their last use. It also stores the inventory, reservations, live job metadata, local mirrors, result receipts and a JSON Lines ledger below its state directory. Records include project, lane, worker, optional thread ID, reason, timing, outcome and fingerprints. They omit raw shell commands and environment values by default. A caller-supplied label can still contain private text. The active ledger is compacted at 32 MiB by retaining roughly the latest half. Keep the directory private. Redact diagnostic output before sharing.
