@@ -6,13 +6,13 @@ V1 targets Linux and macOS with one-shot SSH workers. The host suite is the deve
 
 Run `scripts/test` from this repository. It needs stable Rust with rustfmt and Clippy, Git, tar, rsync 3 and a SHA-256 utility. Cargo can use cached crates with `CARGO_NET_OFFLINE=true`. No existing inventory or SSH account is read by the fixtures.
 
-The Linux x86-64 run on 2026-12-31 passed 8 unit tests and 80 CLI tests with no skips. A separate run of `scripts/test-ssh` verified result collection, preservation of stdin across three successive lanes and connection sharing using a local OpenSSH client, one-shot sshd, disposable keys and rsync. That script needs Linux, because macOS lets only root run its sshd.
+The Linux x86-64 run on 2026-12-31 passed 8 unit tests and 81 CLI tests with no skips. A separate run of `scripts/test-ssh` verified result collection, preservation of stdin across three successive lanes and connection sharing using a local OpenSSH client, one-shot sshd, disposable keys and rsync. That script needs Linux, because macOS lets only root run its sshd.
 
 ## Native macOS
 
-On 2026-12-31 the suite passed on an Apple silicon Mac with macOS 27.2: 8 unit tests and 79 CLI tests (one CLI test is only for Linux). A Linux coordinator then ran real jobs on that Mac over SSH, with Apple's own rsync at the far end. Checked there: upload and first run, exit codes and results, a repeat run that sent nothing, Cargo building again after an edit and only then, `--quick`, cancellation, `mine --now` and a dropped connection (each also ended a child under `timeout`), the keep-awake process, waiting for the charger with and without `--lid-ok` and `mains_only`, and moving to another machine meanwhile. The readings of `status --probe` for power, memory, disk, idle time and graphics restarts agreed with the system's own tools.
+On 2026-12-31 the suite passed on an Apple silicon Mac with macOS 27.2: 8 unit tests and 81 CLI tests (one more is only for Linux). A Linux coordinator then ran real jobs on that Mac over SSH, with Apple's own rsync at the far end. Checked there: upload and first run, exit codes and results, a repeat run that sent nothing, Cargo building again after an edit and only then, `--quick`, cancellation, `mine --now` and a dropped connection (each also ended a child under `timeout`), the keep-awake process, the `qos` clamp and `--priority normal`, waiting for the charger with and without `--lid-ok` and `mains_only`, and moving to another machine meanwhile. The readings of `status --probe` for power, memory, disk, idle time and graphics restarts agreed with the system's own tools.
 
-Not checked natively: heat above normal, `qos` while the owner is active, a real sleep or closed lid, and Intel Macs.
+Not checked natively: heat above normal, a real sleep or closed lid, and Intel Macs.
 
 | Area | Host evidence |
 | --- | --- |
@@ -21,7 +21,7 @@ Not checked natively: heat above normal, `qos` while the owner is active, a real
 | Ownership | Owner reservations, single-job permission, release, revocation, timed drains, a successful replacement and a destination that never acknowledges. Coordinated local work uses a second disposable inventory. |
 | Recovery | Client cancellation, dead waiters, process group termination, a broken connection during execution, interrupted transfers, replay of original inputs and separation of job exits from transport failures. |
 | Workers | The transport reports Linux and Darwin on x86-64 and Arm64. Each target uses a host executable as the worker artifact. Tests also refuse an unknown target, wrong OS and missing cross build. |
-| Resource policy | Synthetic system command output, restart reports, Linux procfs and stale activity files exercise the same parsers and decisions as real readings. A stand-in checks the systemd scope arguments. |
+| Resource policy | Synthetic system command output, restart reports, Linux procfs and stale activity files exercise the same parsers and decisions as real readings. A stand-in checks the systemd scope arguments, and that a job ended at its memory limit is reported as that. |
 | Local tooling | Initialization, diagnostic checks, reporting, opt-in probing, staged installation, version activation, rollback, removal and refusal to overwrite another launcher. |
 
 ## Check the reference independently
@@ -80,8 +80,15 @@ A second review compared both implementations in full, and reproduced the main s
 | A build kept on a worker didn't notice edits. Every input had a date made from its content, always years old, so Cargo and Make took their last build for current and tested old code. The reference has the same fault. | A changed input gets the worker's time of arrival. Unchanged ones are neither sent nor touched. The last inputs are kept next to the mirror to compare with, which takes their size on disk once more where the filesystem can't share blocks. |
 | Pausing a job on macOS killed it, because the system reports a stopped child like an ended one | Only an exit counts as the end. |
 | Memory and graphics readings were empty when a job's PATH had no `/usr/sbin` | The system folders are always searched. |
+| With `qos` set, no job started while the Mac's owner was active: the clamp was looked for in the wrong folder | It is found, and a test on macOS runs it. |
 | Bytes sent were counted as 0 with Apple's rsync | Its wording is understood. |
 | A job waiting on a machine without a charger said "waiting for battery" at every check | It names the charger and `--lid-ok`, once. |
+
+## Found with a real systemd
+
+| Failure | Now |
+| --- | --- |
+| With `systemd_scope`, `systemd-run` 254 and later replaced `${NAME}` in a job's command before the shell saw it, so loop and script variables came out empty | It is told to leave the command alone. |
 
 ## Intended differences from the reference
 
@@ -106,8 +113,8 @@ A second review compared both implementations in full, and reproduced the main s
 - [x] Audit dependency licenses. All 65 locked packages are available under MIT, Apache-2.0 or Unlicense terms, one with Unicode-3.0 data.
 - [x] Check names. `cfleet` and `compute-fleet` were unregistered on crates.io, PyPI, npm and Homebrew on 2026-12-31. Another small project has a command called `cfleet`.
 - [x] Build a Linux x86-64 archive with `scripts/package`, verify its checksum and test installation, upgrade and rollback from it.
-- [x] Qualify on a real Apple silicon Mac: SSH with Apple's rsync, power, graphics counters and keep-awake.
-- [ ] Qualify on a real Mac: sleep, a closed lid, and `qos` while its owner is active.
+- [x] Qualify on a real Apple silicon Mac: SSH with Apple's rsync, power, graphics counters, the `qos` clamp and keep-awake.
+- [ ] Qualify on a real Mac: sleep and a closed lid.
 - [x] License the project under MIT.
 - [ ] Turn on private vulnerability reporting when the repository becomes public, scan the candidate history and release artifacts, and review the example configuration.
 - [x] Build a macOS Arm64 archive and test installation and removal from it. `scripts/package` keeps the builder's home path out of the executable.
