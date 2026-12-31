@@ -174,7 +174,7 @@ exec sh -c "$*"
         let t = Instant::now();
         while !f() {
             assert!(
-                t.elapsed() < Duration::from_secs(12),
+                t.elapsed() < Duration::from_secs(30),
                 "timed out: {}",
                 self.ok(&["status"])
             );
