@@ -1721,6 +1721,25 @@ fn prune_respects_active_and_unmanaged_directories() {
 }
 
 #[test]
+fn a_sparse_file_counts_as_what_it_takes_on_the_disk() {
+    let l = Lab::new();
+    let state = l.dir.join("state");
+    let name = "d".repeat(41);
+    let dir = state.join("mirrors").join(&name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(state.join("usage")).unwrap();
+    fs::write(state.join("usage").join(&name), []).unwrap();
+    // As the index of Xcode's compile cache: 40 GB long, and next to nothing on the disk.
+    let index = fs::File::create(dir.join("index")).unwrap();
+    index.set_len(40 << 30).unwrap();
+    let cfg = state.join("machines.toml");
+    let old = fs::read_to_string(&cfg).unwrap();
+    fs::write(&cfg, old + "limits={max_cache_gb=1}\n").unwrap();
+    l.ok(&["run", "other", "true"]);
+    assert!(dir.join("index").exists());
+}
+
+#[test]
 fn worker_reports_forward_and_fall_back_without_mutating_local_holds() {
     let l = Lab::new();
     let cfg = l.dir.join("state/machines.toml");
