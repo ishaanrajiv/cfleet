@@ -3307,3 +3307,38 @@ fn a_machine_that_leaves_is_noticed_and_comes_back() {
     assert!(m["connection"]["last_seen_at"].is_string());
     assert!(m["connection"]["next_check_at"].as_str() > m["connection"]["checked_at"].as_str());
 }
+
+#[test]
+fn lanes_in_a_folder_of_choice() {
+    let l = Lab::new();
+    let cfg = l.dir.join("state/machines.toml");
+    let base = fs::read_to_string(&cfg).unwrap();
+    let machine = |extra: &str| fs::write(&cfg, format!("{base}{extra}")).unwrap();
+    machine("mirrors = '../out'\n");
+    assert!(!l.cmd(&["status"]).output().unwrap().status.success());
+    machine("mirrors = 'dev/mirrors'\n");
+    // A folder from before is taken over: its build stays, its old source goes.
+    let lane = l.dir.join("user/dev/mirrors/work-app");
+    fs::create_dir_all(lane.join("build")).unwrap();
+    fs::write(lane.join("build/kept"), "warm").unwrap();
+    fs::write(lane.join("stale"), "old").unwrap();
+    fs::write(l.project.join("source"), "new").unwrap();
+    l.ok(&[
+        "run",
+        "app",
+        "cat build/kept source && test ! -e stale && echo app > build/app",
+    ]);
+    assert_eq!(fs::read_to_string(lane.join("build/app")).unwrap(), "app\n");
+    assert_eq!(l.ok(&["run", "app", "--quick", "cat build/app"]), "app\n");
+    // The lane that made room is one cfleet made, and only that.
+    let mine = lane.with_file_name("not-a-lane");
+    fs::create_dir(&mine).unwrap();
+    machine("mirrors = 'dev/mirrors'\nlimits={min_disk_gb=4000000000}\n");
+    let job = l.start(&["run", "other", "true"]);
+    l.until(|| !lane.exists());
+    assert!(mine.exists());
+    unsafe {
+        libc::kill(job.0.id() as i32, libc::SIGTERM);
+    }
+    assert_eq!(job.code(), 143);
+}

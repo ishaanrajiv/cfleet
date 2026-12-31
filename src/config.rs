@@ -132,6 +132,8 @@ pub struct Machine {
     #[serde(default)]
     pub shared: Vec<String>,
     pub may: Option<Vec<String>>,
+    /// Where lanes are kept, from the home folder, as <project>-<lane>.
+    pub mirrors: Option<String>,
 }
 /// Whether it can be a memory limit.
 pub fn gigabytes(n: f64) -> bool {
@@ -200,6 +202,9 @@ impl Pool {
                         .all(|kind| matches!(kind.as_str(), "cpu" | "draw" | "timing" | "cuda")),
                     "{name}: unknown job class"
                 );
+            }
+            if let Some(folder) = &m.mirrors {
+                files::safe_folder(folder).with_context(|| format!("{name}: mirrors"))?;
             }
             if let Some(r) = &m.never {
                 Regex::new(r)?;

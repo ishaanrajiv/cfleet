@@ -357,6 +357,7 @@ fn direct_job(
             seed: None,
             keep: vec![],
             prefix: String::new(),
+            folder: None,
             argv: argv
                 .iter()
                 .map(|s| s.replace("{threads}", &job.threads.to_string()))
@@ -498,7 +499,15 @@ impl Work<'_> {
         let t = self.task;
         let req = Request {
             key: key.clone(),
-            prefix: self.prefix.clone(),
+            prefix: if machine.mirrors.is_some() {
+                format!("{}-", j.project)
+            } else {
+                self.prefix.clone()
+            },
+            folder: machine
+                .mirrors
+                .as_ref()
+                .map(|m| format!("{m}/{}-{}", j.project, j.lane)),
             direct: None,
             here: false,
             seed: self.project.seed.clone(),

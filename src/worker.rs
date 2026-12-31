@@ -42,6 +42,9 @@ pub struct Request {
     pub keep: Vec<String>,
     pub prefix: String,
     pub mirror: String,
+    /// The lane's folder under the home folder, where the inventory names one.
+    #[serde(default)]
+    pub folder: Option<String>,
     pub machine: String,
     pub threads: u32,
     pub argv: Vec<String>,
@@ -473,9 +476,16 @@ fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<Pulse>)
         };
         Some(permit)
     };
-    let mirrors = base.join("mirrors");
+    let dir = match &req.folder {
+        Some(folder) => {
+            files::safe_folder(folder)?;
+            PathBuf::from(env::var_os("HOME").context("no HOME")?).join(folder)
+        }
+        None => base.join("mirrors").join(&req.mirror),
+    };
+    ensure!(!dir.is_symlink(), "refusing linked {}", dir.display());
+    let mirrors = dir.parent().context("no folder for mirrors")?.to_owned();
     mkdir(&mirrors)?;
-    let dir = mirrors.join(&req.mirror);
     let incoming = base.join("incoming").join(&req.key);
     let lock_dir = base.join("locks");
     mkdir(&lock_dir)?;
@@ -489,6 +499,9 @@ fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<Pulse>)
                 return finish(End::new(127, "spawn failed"));
             }
         }
+    } else if let Some(folder) = &req.folder {
+        // Two lanes can come to one name: a-b of project x, and b of x-a.
+        files::hash(folder.as_bytes())
     } else {
         req.mirror.clone()
     };
@@ -522,6 +535,7 @@ fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<Pulse>)
         if let Err(e) = files::prune(
             base,
             &req.mirror,
+            req.folder.is_some().then_some(dir.as_path()),
             caps.max_cache_gb.saturating_mul(1 << 30),
             caps.min_disk_gb,
         ) {
@@ -540,6 +554,9 @@ fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<Pulse>)
         }
     }
     if req.policy.quick {
+        if req.folder.is_some() {
+            mkdir(&dir)?;
+        }
         let end = execute(req, &dir, false, account, permit.as_ref(), poll)?;
         return finish(end);
     }
