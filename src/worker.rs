@@ -471,7 +471,9 @@ fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<Pulse>)
             files::seed(&mirrors, &dir, &req.prefix, seed)?
         }
         let copied = files::apply(&incoming, &dir, req.seed.as_deref(), &req.keep);
-        let _ = fs::remove_dir_all(&incoming);
+        if copied.is_err() || files::retain(base, &incoming, &req.mirror).is_err() {
+            let _ = fs::remove_dir_all(&incoming);
+        }
         if let Err(e) = copied {
             eprintln!("cfleet: staging failed: {e}");
             return finish(End::new(253, "not sent"));
@@ -611,7 +613,7 @@ pub fn prepare(home: &Path, host: &str, mirror: &str, expected_os: &str) -> Resu
         .with_context(|| format!("need a worker build at {}", local.display()))?;
     let bin = format!(".cache/cfleet/bin/{sum}");
     let check = format!(
-        "umask 077 && mkdir -p .cache/cfleet/bin .cache/cfleet/incoming .cache/cfleet/mirrors/{mirror} && if test -x {bin}; then echo ready; else echo upload; fi"
+        "umask 077 && mkdir -p .cache/cfleet/bin .cache/cfleet/incoming .cache/cfleet/mirrors/{mirror} .cache/cfleet/inputs/{mirror} && if test -x {bin}; then echo ready; else echo upload; fi"
     );
     let r = files::ssh(host).arg(check).output()?;
     ensure!(r.status.success(), "prepare {host}");

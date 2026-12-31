@@ -20,7 +20,11 @@ pub fn run(cmd: &Command) -> Result<u64> {
             stats.take(64 * 1024).read_to_string(&mut raw)?;
             let bytes = raw
                 .lines()
-                .find_map(|s| s.strip_prefix("Literal data:"))
+                // The second is what the rsync that comes with macOS calls it.
+                .find_map(|s| {
+                    s.strip_prefix("Literal data:")
+                        .or_else(|| s.strip_prefix("Unmatched data:"))
+                })
                 .and_then(|s| s.split_whitespace().next()?.replace(',', "").parse().ok());
             return Ok(bytes.unwrap_or_default());
         }

@@ -116,7 +116,13 @@ pub fn exited(pid: u32) -> Result<bool> {
             }
             return Err(e.into());
         }
-        Ok(info.si_pid() != 0)
+        // macOS also reports a child that is only stopped, with a zero result.
+        // Taking that for its end would kill every job that is paused.
+        Ok(info.si_pid() != 0
+            && matches!(
+                info.si_code,
+                libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED
+            ))
     }
 }
 fn errno() -> i32 {

@@ -411,11 +411,11 @@ fn rsync() -> Result<Command> {
     c.env("PATH", worker::tool_path()?);
     Ok(c)
 }
-// macOS has an rsync of its own, without the options used here.
+// Prefer an installed rsync 3 to the one that comes with macOS, which also works.
 const REMOTE_RSYNC: &str = "PATH=/opt/homebrew/bin:/usr/local/bin:$PATH rsync";
 
-/// `host`: the machine at the other end, if there is one. `mirror`: the last
-/// inputs of this lane there, whose unchanged files are linked, not sent.
+/// `host`: the machine at the other end, if there is one. `mirror`: the lane
+/// there, whose last inputs are kept. Unchanged files are linked to them, not sent.
 pub fn sync(host: Option<&str>, from: &str, to: &str, mirror: Option<&str>) -> Result<u64> {
     let mut c = rsync()?;
     c.args(["-rlpt", "--safe-links", "--timeout=45"]);
@@ -428,9 +428,10 @@ pub fn sync(host: Option<&str>, from: &str, to: &str, mirror: Option<&str>) -> R
     if let Some(id) = mirror {
         valid(id)?;
         // Never write into the mirror itself: a previous holder may still be
-        // active. A file's date comes from its content, so size and date tell.
+        // active. No job sees these copies. A file's date comes from its
+        // content, so size and date tell.
         c.arg("--stats")
-            .arg(format!("--link-dest=../../mirrors/{id}"));
+            .arg(format!("--link-dest=../../inputs/{id}"));
     }
     c.arg("--").arg(from).arg(to);
     transfer::run(&c)
@@ -609,21 +610,11 @@ pub fn seed(mirrors: &Path, dir: &Path, prefix: &str, seed: &str) -> Result<()> 
 /// Makes the mirror match the inputs. `keep`: paths of the project that are never
 /// sent, so what the machine has there is its own.
 pub fn apply(from: &Path, to: &Path, seed: Option<&str>, keep: &[String]) -> Result<()> {
-    // Unchanged inputs share their bytes with the mirror. Had a lost job
-    // written to one in place meanwhile, its date would no longer be a stamp.
-    for item in WalkDir::new(from) {
-        let e = item?;
-        if e.file_type().is_file() {
-            use std::os::unix::fs::MetadataExt;
-            ensure!(
-                (1_500_000_000..1_700_000_000).contains(&e.metadata()?.mtime()),
-                "{} changed during the transfer",
-                e.path().strip_prefix(from)?.display()
-            );
-        }
-    }
+    // Compares what the files hold, and leaves their dates out. One that changed
+    // gets the time of now, so Cargo and Make see that it is newer than their
+    // last build. One that didn't isn't touched, and isn't built again.
     let mut c = rsync()?;
-    c.args(["-rlpt", "--safe-links", "--delete"]);
+    c.args(["-rlp", "--checksum", "--safe-links", "--delete"]);
     // "P" keeps a folder from being deleted, wherever it is, and hides nothing.
     for name in MADE {
         c.arg(format!("--filter=P {name}/***"));
@@ -662,6 +653,17 @@ pub fn apply(from: &Path, to: &Path, seed: Option<&str>, keep: &[String]) -> Res
             .success(),
         "mirror update failed"
     );
+    Ok(())
+}
+/// Keeps what was sent, for the next transfer to compare with.
+pub fn retain(base: &Path, incoming: &Path, mirror: &str) -> Result<()> {
+    let inputs = base.join("inputs");
+    mkdir(&inputs)?;
+    let kept = inputs.join(mirror);
+    if kept.exists() {
+        fs::remove_dir_all(&kept)?;
+    }
+    fs::rename(incoming, kept)?;
     Ok(())
 }
 
@@ -707,19 +709,21 @@ pub fn prune(base: &Path, keep: &str, budget: u64, min_disk_gb: u64) -> Result<(
         if dir.is_symlink() || !dir.is_dir() {
             continue;
         }
+        let inputs = base.join("inputs").join(&name);
         let size = WalkDir::new(&dir)
             .into_iter()
+            .chain(WalkDir::new(&inputs))
             .flatten()
             .filter_map(|e| e.metadata().ok())
             .map(|m| m.len())
             .sum::<u64>();
         total += size;
         if name != keep {
-            entries.push((item.metadata()?.modified()?, name, dir, size));
+            entries.push((item.metadata()?.modified()?, name, dir, inputs, size));
         }
     }
     entries.sort_unstable();
-    for (_, name, dir, size) in entries {
+    for (_, name, dir, inputs, size) in entries {
         if (budget == 0 || total <= budget)
             && (min_disk_gb == 0
                 || limits::Reading::observe(&limits::Limits {
@@ -741,6 +745,7 @@ pub fn prune(base: &Path, keep: &str, budget: u64, min_disk_gb: u64) -> Result<(
         if dir.is_dir() {
             fs::remove_dir_all(dir)?;
         }
+        let _ = fs::remove_dir_all(inputs);
         let _ = fs::remove_file(marks.join(name));
         total = total.saturating_sub(size);
     }

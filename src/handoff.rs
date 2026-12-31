@@ -206,9 +206,21 @@ pub fn available(host: &str, bin: &str, req: &worker::Request) -> Result<Option<
     let mut child = files::ssh(host)
         .arg(format!("exec {bin} __check"))
         .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()?;
     let sent = serde_json::to_writer(child.stdin.take().unwrap(), &claim);
-    match child.wait()?.code() {
+    let output = child.wait_with_output()?;
+    let said = String::from_utf8_lossy(&output.stderr)
+        .trim_end()
+        .to_owned();
+    // The same check runs again and again while a job waits.
+    static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    let mut last = LAST.lock().unwrap();
+    if !said.is_empty() && *last != said {
+        eprintln!("{said}");
+        *last = said;
+    }
+    match output.status.code() {
         Some(0) => {
             sent?;
             Ok(None)

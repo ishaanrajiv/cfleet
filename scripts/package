@@ -14,7 +14,14 @@ if ! ls LICENSE* >/dev/null 2>&1 && [ "${1:-}" != --draft ]; then
     echo "The project has no license yet. Add one, or pass --draft for a local test." >&2
     exit 1
 fi
-cargo build --release --locked -j "${CARGO_BUILD_JOBS:-4}"
+# Panic messages hold source paths. Leave the builder's folders out of them.
+separator=$(printf '\037')
+CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/build${separator}--remap-path-prefix=$PWD=/build/cfleet" \
+    cargo build --release --locked -j "${CARGO_BUILD_JOBS:-4}"
+if LC_ALL=C grep -aqF "$HOME/" target/release/cfleet; then
+    echo "The build contains paths of this account." >&2
+    exit 1
+fi
 name="cfleet-$(target/release/cfleet --version | cut -d ' ' -f 2)-$platform"
 rm -rf "target/package/$name"
 mkdir -p "target/package/$name"

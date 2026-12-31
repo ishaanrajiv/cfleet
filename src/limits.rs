@@ -58,7 +58,11 @@ pub struct Reading {
     pub unavailable: bool,
 }
 fn capture(cmd: &str, args: &[&str]) -> String {
+    // Several of these are in /usr/sbin, which a scheduled job's PATH may lack.
+    let mut path = env::var_os("PATH").unwrap_or_default();
+    path.push(":/usr/bin:/bin:/usr/sbin:/sbin");
     Command::new(cmd)
+        .env("PATH", path)
         .args(args)
         .output()
         .ok()
@@ -99,6 +103,9 @@ fn rule(text: &str) -> Option<bool> {
     eprintln!("cfleet: pause rule timed out; skipping it for one minute");
     None
 }
+/// A machine on battery starts nothing, unless the job says otherwise.
+const CHARGER: &str = "the charger. The machine is on battery, and --lid-ok starts the job anyway";
+const MAINS_ONLY: &str = "the charger. The machine is set to run nothing on battery";
 impl Reading {
     pub fn observe(l: &Limits) -> Self {
         Self::sample(l, env::consts::OS, Path::new("/"), capture)
@@ -197,7 +204,7 @@ impl Policy {
             return Stop;
         }
         if r.battery && (l.mains_only || (!running && !self.lid_ok)) {
-            return Wait("battery");
+            return Wait(if l.mains_only { MAINS_ONLY } else { CHARGER });
         }
         if l.max_heat.is_some_and(|max| r.heat > max) {
             return Wait("thermal pressure");
@@ -307,13 +314,13 @@ impl Monitor {
                 self.policy.away = false
             }
             self.decision = self.policy.decide(&self.reading, running);
-            if matches!(self.decision, Decision::Wait("battery")) && running {
+            if self.decision == Decision::Wait(MAINS_ONLY) && running {
                 if self
                     .pause_since
                     .get_or_insert_with(Instant::now)
                     .elapsed()
                     .as_secs()
-                    >= self.policy.limits.battery_grace_secs.unwrap_or(120)
+                    >= self.policy.limits.battery_grace_secs.unwrap_or(300)
                 {
                     self.decision = Decision::Stop
                 }
@@ -464,12 +471,12 @@ mod tests {
             battery: true,
             ..Default::default()
         };
-        assert_eq!(p.decide(&r, false), Wait("battery"));
+        assert_eq!(p.decide(&r, false), Wait(CHARGER));
         assert_eq!(p.decide(&r, true), Run);
         p.lid_ok = true;
         assert_eq!(p.decide(&r, false), Run);
         p.limits.mains_only = true;
-        assert_eq!(p.decide(&r, true), Wait("battery"));
+        assert_eq!(p.decide(&r, true), Wait(MAINS_ONLY));
         r.battery = false;
         p.limits.min_memory_percent = 65;
         assert_eq!(p.decide(&r, false), Wait("free memory"));
@@ -556,7 +563,7 @@ mod tests {
         );
         assert_eq!(policy.decide(&normal, false), Stop);
         policy.limits.accepted_restart = Some("100:1".into());
-        assert_eq!(policy.decide(&on_battery, false), Wait("battery"));
+        assert_eq!(policy.decide(&on_battery, false), Wait(CHARGER));
         assert_eq!(policy.decide(&hot, true), Wait("thermal pressure"));
         assert_eq!(policy.decide(&normal, false), Run);
     }

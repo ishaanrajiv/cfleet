@@ -14,7 +14,8 @@ daemon=$(command -v sshd || echo /usr/sbin/sshd)
 test -x "$daemon" || { echo "This optional test requires sshd" >&2; exit 1; }
 case $(uname -s) in
     Linux) platform=linux ;;
-    Darwin) platform=macos ;;
+    # macOS lets only root open an audit session, which its sshd insists on.
+    Darwin) echo "This test needs Linux. On a Mac, use Remote Login and a real worker." >&2; exit 1 ;;
     *) exit 1 ;;
 esac
 for k in host user; do

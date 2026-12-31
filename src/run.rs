@@ -467,7 +467,7 @@ impl Work<'_> {
         } else {
             let dir = self.home.join("incoming").join(key);
             mkdir(&dir)?;
-            mkdir(&self.home.join("mirrors").join(&self.mirror))?;
+            mkdir(&self.home.join("inputs").join(&self.mirror))?;
             (None, dir.to_str().context("invalid path")?.to_owned())
         };
         let sent = files::sync(

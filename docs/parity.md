@@ -6,7 +6,13 @@ V1 targets Linux and macOS with one-shot SSH workers. The host suite is the deve
 
 Run `scripts/test` from this repository. It needs stable Rust with rustfmt and Clippy, Git, tar, rsync 3 and a SHA-256 utility. Cargo can use cached crates with `CARGO_NET_OFFLINE=true`. No existing inventory or SSH account is read by the fixtures.
 
-The Linux x86-64 run on 2026-12-31 passed 8 unit tests and 79 CLI tests with no skips. A separate run of `scripts/test-ssh` verified result collection, preservation of stdin across three successive lanes and connection sharing using a local OpenSSH client, one-shot sshd, disposable keys and rsync. No connection to an external machine was made.
+The Linux x86-64 run on 2026-12-31 passed 8 unit tests and 80 CLI tests with no skips. A separate run of `scripts/test-ssh` verified result collection, preservation of stdin across three successive lanes and connection sharing using a local OpenSSH client, one-shot sshd, disposable keys and rsync. That script needs Linux, because macOS lets only root run its sshd.
+
+## Native macOS
+
+On 2026-12-31 the suite passed on an Apple silicon Mac with macOS 27.2: 8 unit tests and 79 CLI tests (one CLI test is only for Linux). A Linux coordinator then ran real jobs on that Mac over SSH, with Apple's own rsync at the far end. Checked there: upload and first run, exit codes and results, a repeat run that sent nothing, Cargo building again after an edit and only then, `--quick`, cancellation, `mine --now` and a dropped connection (each also ended a child under `timeout`), the keep-awake process, waiting for the charger with and without `--lid-ok` and `mains_only`, and moving to another machine meanwhile. The readings of `status --probe` for power, memory, disk, idle time and graphics restarts agreed with the system's own tools.
+
+Not checked natively: heat above normal, `qos` while the owner is active, a real sleep or closed lid, and Intel Macs.
 
 | Area | Host evidence |
 | --- | --- |
@@ -48,7 +54,7 @@ The independent review of the first candidate found six high-priority failures. 
 | Missing snapshot inputs | Tests cover scripts named build, export-ignore attributes, explicit lane paths within skipped directories and credential exclusion diagnostics. |
 | SSH cleanup consumed piped input | The real OpenSSH test processes every line in a three-lane input stream. |
 
-Additional checks cover deadline units, nonoverlapping CPU allocation, measured load, worker-wide pause rules before input transfer, concurrent output collection, directory aliases, an offline queue and multiple command arguments. A readiness check is advisory. Resource conditions can still change during a transfer. The macOS driver counter, taskpolicy clamp and keep-awake process still need native verification.
+Additional checks cover deadline units, nonoverlapping CPU allocation, measured load, worker-wide pause rules before input transfer, concurrent output collection, directory aliases, an offline queue and multiple command arguments. A readiness check is advisory. Resource conditions can still change during a transfer.
 
 ## Second review
 
@@ -66,6 +72,16 @@ A second review compared both implementations in full, and reproduced the main s
 | A worker that was shut down reported its signal as the command's result | It counts as a lost connection. |
 | An unreachable coordinator could give exit 1 rather than 75 | The race in the first write is gone. |
 | Also missing: rows of exclusive jobs, shared memory of an unreachable worker, builds refused as `--quick`, tools first in the worker's PATH, repeated long-run warnings, cleanup of abandoned uploads | Added. |
+
+## Found on a real Mac
+
+| Failure | Now |
+| --- | --- |
+| A build kept on a worker didn't notice edits. Every input had a date made from its content, always years old, so Cargo and Make took their last build for current and tested old code. The reference has the same fault. | A changed input gets the worker's time of arrival. Unchanged ones are neither sent nor touched. The last inputs are kept next to the mirror to compare with, which takes their size on disk once more where the filesystem can't share blocks. |
+| Pausing a job on macOS killed it, because the system reports a stopped child like an ended one | Only an exit counts as the end. |
+| Memory and graphics readings were empty when a job's PATH had no `/usr/sbin` | The system folders are always searched. |
+| Bytes sent were counted as 0 with Apple's rsync | Its wording is understood. |
+| A job waiting on a machine without a charger said "waiting for battery" at every check | It names the charger and `--lid-ok`, once. |
 
 ## Intended differences from the reference
 
@@ -90,10 +106,12 @@ A second review compared both implementations in full, and reproduced the main s
 - [x] Audit dependency licenses. All 65 locked packages are available under MIT, Apache-2.0 or Unlicense terms, one with Unicode-3.0 data.
 - [x] Check names. `cfleet` and `compute-fleet` were unregistered on crates.io, PyPI, npm and Homebrew on 2026-12-31. Another small project has a command called `cfleet`.
 - [x] Build a Linux x86-64 archive with `scripts/package`, verify its checksum and test installation, upgrade and rollback from it.
-- [ ] Qualify on real Macs: rsync 3 over SSH, sleep and power, graphics counters, taskpolicy and keep-awake.
+- [x] Qualify on a real Apple silicon Mac: SSH with Apple's rsync, power, graphics counters and keep-awake.
+- [ ] Qualify on a real Mac: sleep, a closed lid, and `qos` while its owner is active.
 - [x] License the project under MIT.
 - [ ] Turn on private vulnerability reporting when the repository becomes public, scan the candidate history and release artifacts, and review the example configuration.
-- [ ] Build and test the macOS and Linux Arm64 archives.
+- [x] Build a macOS Arm64 archive and test installation and removal from it. `scripts/package` keeps the builder's home path out of the executable.
+- [ ] Build and test the macOS x86-64 and Linux Arm64 archives.
 - [ ] Obtain explicit approval for visibility changes and separately for any deployment or migration.
 
 ## V2
