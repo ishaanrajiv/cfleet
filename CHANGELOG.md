@@ -4,6 +4,12 @@ Versions follow [semantic versioning](https://semver.org). Before 1.0, a minor v
 
 Use builds of one version on all sides. `cfleet` sends its own build to the other machines, so updating the coordinator is enough.
 
+## 0.1.1 (2027-01-01)
+
+- `max_cache_gb` counts what folders take on the disk. It counted the length of sparse files, such as those of Xcode's compile cache, and so deleted folders that were still in use.
+- A job no longer ends when nobody reads the output of cfleet any more, as with `cfleet run ... 2>&1 | head -1`.
+- `skip` takes the wildcards `*` and `?`, as in `skip = ["build-*"]`. They matched nothing before.
+
 ## 0.1.0 (2027-01-01)
 
 The first public version.

@@ -1721,6 +1721,34 @@ fn prune_respects_active_and_unmanaged_directories() {
 }
 
 #[test]
+fn a_job_goes_on_when_nobody_reads_the_output_any_more() {
+    // As with `cfleet run ... 2>&1 | head -1`: what cfleet says itself has nowhere
+    // to go, which is no reason to lose the job or its results.
+    let l = Lab::new();
+    l.worker();
+    for on in ["local", "helper"] {
+        let mut job = l.start(&[
+            "run",
+            on,
+            "--on",
+            on,
+            "mkdir -p out; echo kept > out/result",
+        ]);
+        drop(job.0.stdout.take());
+        drop(job.0.stderr.take());
+        assert_eq!(job.code(), 0, "{on}");
+        let result = l.project.join("out").join(on).join("result");
+        assert_eq!(fs::read_to_string(result).unwrap(), "kept\n");
+    }
+    for look in [["status"].as_slice(), &["api", "machines"]] {
+        let mut look = l.start(look);
+        drop(look.0.stdout.take());
+        assert_eq!(look.code(), 0);
+    }
+    assert!(!l.dir.join("state/errors.jsonl").exists());
+}
+
+#[test]
 fn a_sparse_file_counts_as_what_it_takes_on_the_disk() {
     let l = Lab::new();
     let state = l.dir.join("state");
@@ -2415,7 +2443,7 @@ fn skipped_paths_on_the_worker_are_its_own() {
     l.worker();
     fs::write(
         l.project.join("cfleet.toml"),
-        "name='work'\nlinux='.'\nskip=['assets/made']\n",
+        "name='work'\nlinux='.'\nskip=['assets/made','build-*']\n",
     )
     .unwrap();
     fs::create_dir_all(l.project.join("assets/made")).unwrap();
@@ -2423,9 +2451,13 @@ fn skipped_paths_on_the_worker_are_its_own() {
     l.ok(&[
         "run",
         "a",
-        "test ! -e assets/made/here; mkdir -p assets/made; echo there > assets/made/there",
+        "test ! -e assets/made/here; mkdir -p assets/made build-x other-x; echo there | tee assets/made/there build-x/there other-x/there",
     ]);
-    l.ok(&["run", "a", "cat assets/made/there"]);
+    l.ok(&[
+        "run",
+        "a",
+        "cat assets/made/there build-x/there && test ! -e other-x",
+    ]);
 }
 #[test]
 fn unchanged_inputs_are_not_copied_again_and_changes_always_arrive() {
@@ -2792,6 +2824,42 @@ fn an_archive_brings_the_builds_for_other_platforms() {
     assert_eq!(success(run(&prefix.join("bin/cfleet"), &job)), "hi\n");
 }
 #[test]
+fn a_skip_may_have_wildcards() {
+    let l = Lab::new();
+    for f in [
+        "build-a/x",
+        "build-b/deep/x",
+        "builder/x",
+        "src/build-a/x",
+        "docs/é1/x",
+        "docs/10/x",
+    ] {
+        let f = l.project.join(f);
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        fs::write(f, "x").unwrap();
+    }
+    // A link out of the project is refused, unless it is skipped.
+    std::os::unix::fs::symlink("/usr/bin/true", l.project.join("build-a/tool")).unwrap();
+    fs::write(
+        l.project.join("cfleet.toml"),
+        "name='demo'\nskip=['build-*','docs/?1']\n",
+    )
+    .unwrap();
+    let to = l.dir.join("staged");
+    let v = l.json(&["stage", "a", to.to_str().unwrap()]);
+    assert_eq!(v["skip_matches_nothing"], serde_json::json!([]));
+    for (f, sent) in [
+        ("build-a", false),
+        ("build-b", false),
+        ("docs/é1", false),
+        ("docs/10/x", true),
+        ("builder/x", true),
+        ("src/build-a/x", true),
+    ] {
+        assert_eq!(to.join(f).exists(), sent, "{f}");
+    }
+}
+#[test]
 fn a_skip_that_keeps_nothing_back_is_reported() {
     let l = Lab::new();
     fs::create_dir(l.project.join("private")).unwrap();
@@ -2801,8 +2869,8 @@ fn a_skip_that_keeps_nothing_back_is_reported() {
         fs::write(l.project.join("cfleet.toml"), text).unwrap();
         l.json(&["stage", "a", l.dir.join(to).to_str().unwrap()])
     };
-    let v = stage("'privat','private/*','Private'", "one");
-    assert_eq!(v["skip_matches_nothing"].as_array().unwrap().len(), 3);
+    let v = stage("'privat','private/b*','Private','privat*e?'", "one");
+    assert_eq!(v["skip_matches_nothing"].as_array().unwrap().len(), 4);
     assert!(v["files"].to_string().contains("private/a"));
     let v = stage("'./private/'", "two");
     assert_eq!(v["skip_matches_nothing"], serde_json::json!([]));

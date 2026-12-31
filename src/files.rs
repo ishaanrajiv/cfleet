@@ -125,7 +125,30 @@ fn permitted(rel: &Path, is_dir: bool, p: &Project, made: impl Fn() -> bool) -> 
         eprintln!("cfleet: excluded private path {rel:?}. List it in allow_private to send it");
         return false;
     }
-    !p.skip.iter().any(|s| rel.starts_with(s.trim_matches('/')))
+    !p.skip.iter().any(|s| skips(s, rel))
+}
+/// Whether `skip` keeps this path back: the path itself, or a folder it is in.
+fn skips(skip: &str, rel: &Path) -> bool {
+    let mut parts = rel.components();
+    skip.trim_matches('/').split('/').all(|want| {
+        parts
+            .next()
+            .is_some_and(|c| wild(want.as_bytes(), c.as_os_str().as_encoded_bytes()))
+    })
+}
+/// One name of a path against one of `skip`: `*` is any text, `?` one character.
+fn wild(want: &[u8], name: &[u8]) -> bool {
+    match (want, name) {
+        ([b'*', rest @ ..], _) => (0..=name.len()).any(|i| wild(rest, &name[i..])),
+        // Not in the middle of a character.
+        ([b'?', rest @ ..], [_, more @ ..]) => {
+            let end = more.iter().take_while(|b| **b & 0xC0 == 0x80).count();
+            wild(rest, &more[end..])
+        }
+        ([a, rest @ ..], [b, more @ ..]) => a == b && wild(rest, more),
+        ([], []) => true,
+        _ => false,
+    }
 }
 fn copy_tree(
     from: &Path,
@@ -418,22 +441,23 @@ fn rsync() -> Result<Command> {
 // Prefer an installed rsync 3 to the one that comes with macOS, which also works.
 const REMOTE_RSYNC: &str = "PATH=/opt/homebrew/bin:/usr/local/bin:$PATH rsync";
 
-/// Entries of `skip` that keep nothing back: misspelled, a pattern, or not there.
+/// Entries of `skip` that keep nothing back: misspelled, or not there.
 /// Compares names exactly, as the snapshot does, whatever the file system does.
 pub fn idle_skips(root: &Path, p: &Project) -> Vec<String> {
-    let there = |s: &str| {
-        let mut dir = root.to_owned();
-        s.trim_matches('/').split('/').all(|part| {
-            let found = fs::read_dir(&dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|e| e.file_name() == part);
-            dir.push(part);
-            found
+    fn there(dir: &Path, skip: &str) -> bool {
+        let (part, rest) = skip
+            .split_once('/')
+            .map_or((skip, None), |(a, b)| (a, Some(b)));
+        fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
+            wild(part.as_bytes(), e.file_name().as_encoded_bytes())
+                && rest.is_none_or(|r| there(&e.path(), r))
         })
-    };
-    p.skip.iter().filter(|s| !there(s)).cloned().collect()
+    }
+    p.skip
+        .iter()
+        .filter(|s| !there(root, s.trim_matches('/')))
+        .cloned()
+        .collect()
 }
 
 /// `host`: the machine at the other end, if there is one. `mirror`: the lane
@@ -658,7 +682,8 @@ pub fn apply(from: &Path, to: &Path, seed: Option<&str>, keep: &[String]) -> Res
     for path in keep
         .iter()
         .map(|s| s.trim_matches('/'))
-        .filter(|s| plain(s))
+        // rsync reads `*` and `?` as `skip` does.
+        .filter(|s| plain(&s.replace(['*', '?'], "x")))
     {
         c.arg(format!("--filter=P /{path}"))
             .arg(format!("--filter=P /{path}/***"));
