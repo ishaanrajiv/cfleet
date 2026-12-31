@@ -5,7 +5,7 @@
 # --partial allows missing platforms, for local tests only.
 set -eu
 cd "$(dirname "$0")/.."
-all="linux-x86_64 linux-aarch64 macos-aarch64 macos-x86_64"
+all="linux-x86_64 linux-aarch64 macos-aarch64"
 for platform in $all; do
     if [ ! -f "target/dist/$platform/cfleet" ] && [ "${1:-}" != --partial ]; then
         echo "target/dist/$platform/cfleet is missing. scripts/build makes it on the right system." >&2

@@ -21,7 +21,7 @@ cfleet mine laptop                 # you need the laptop: no new jobs there for 
 - **It keeps out of your way.** Jobs stay within a machine's threads, wait while a laptop is on battery, and leave when you want the machine back.
 - **Made for coding agents too.** Many agents can share the queue. Commands print JSON with `--json`, errors say how to fix them, and `cfleet guide` explains it all.
 
-It runs on Linux and macOS, on x86-64 and Arm64. It is young: read [what has been tested](docs/testing.md) before you rely on it.
+It runs on Linux (x86-64 and Arm64) and on Macs with Apple silicon. It is young: read [what has been tested](docs/testing.md) before you rely on it.
 
 ## Set it up
 

@@ -1398,7 +1398,6 @@ fn concurrent_submissions_drain_and_account_for_every_job() {
 fn worker_target_matrix_runs_entirely_on_the_host() {
     for (os, arch, uname) in [
         ("macos", "aarch64", "Darwin arm64"),
-        ("macos", "x86_64", "Darwin x86_64"),
         ("linux", "aarch64", "Linux aarch64"),
         ("linux", "x86_64", "Linux x86_64"),
     ] {
@@ -1447,8 +1446,10 @@ fn mismatched_worker_and_missing_cross_build_fail_before_execution() {
     };
     fs::write(l.dir.join("platform"), format!("Darwin {arch}")).unwrap();
     assert_eq!(probe(), false);
-    fs::write(l.dir.join("platform"), "Unknown cpu").unwrap();
-    assert_eq!(probe(), false);
+    for unsupported in ["Unknown cpu", "Darwin x86_64"] {
+        fs::write(l.dir.join("platform"), unsupported).unwrap();
+        assert_eq!(probe(), false);
+    }
     assert!(!l.dir.join("remote/.cache/cfleet/bin").exists());
 }
 

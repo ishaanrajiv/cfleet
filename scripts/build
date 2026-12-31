@@ -1,14 +1,14 @@
 #!/bin/sh
 # Build release executables into target/dist/<platform>/cfleet.
 # scripts/build [platform...]    by default every platform this host can build:
-#   Linux: linux-x86_64 and linux-aarch64, static. macOS: macos-aarch64 and macos-x86_64.
+#   Linux: linux-x86_64 and linux-aarch64, static. macOS: macos-aarch64.
 # Each needs its Rust target: rustup target add <the triple named below>
 set -eu
 cd "$(dirname "$0")/.."
 if [ $# -eq 0 ]; then
     case "$(uname -s)" in
         Linux) set -- linux-x86_64 linux-aarch64 ;;
-        Darwin) set -- macos-aarch64 macos-x86_64 ;;
+        Darwin) set -- macos-aarch64 ;;
         *) echo "unsupported host" >&2; exit 1 ;;
     esac
 fi
@@ -22,7 +22,6 @@ for platform in "$@"; do
         linux-aarch64) triple=aarch64-unknown-linux-musl
             extra="${separator}-Clinker=rust-lld${separator}-Clink-self-contained=yes" ;;
         macos-aarch64) triple=aarch64-apple-darwin ;;
-        macos-x86_64) triple=x86_64-apple-darwin ;;
         *) echo "unknown platform $platform" >&2; exit 1 ;;
     esac
     CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/build${separator}--remap-path-prefix=$PWD=/build/cfleet$extra" \

@@ -9,8 +9,7 @@ main() {
         "Linux x86_64") platform=linux-x86_64 ;;
         "Linux aarch64") platform=linux-aarch64 ;;
         "Darwin arm64") platform=macos-aarch64 ;;
-        "Darwin x86_64") platform=macos-x86_64 ;;
-        *) echo "cfleet runs on Linux and macOS, on x86-64 and Arm64. This is $(uname -sm)." >&2; exit 1 ;;
+        *) echo "cfleet runs on Linux (x86-64 and Arm64) and on Macs with Apple silicon. This is $(uname -sm)." >&2; exit 1 ;;
     esac
     releases=https://github.com/ishaanrajiv/cfleet/releases
     if [ -n "${CFLEET_VERSION:-}" ]; then from="$releases/download/$CFLEET_VERSION"; else from="$releases/latest/download"; fi
