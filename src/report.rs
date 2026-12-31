@@ -10,14 +10,6 @@ fn seconds(ms: &Value) -> String {
 }
 pub fn present(data: &Value) -> bool {
     if let Some(rows) = data["machines"].as_array() {
-        if data["ok"] == true {
-            let names = rows.iter().filter_map(Value::as_str).collect::<Vec<_>>();
-            println!(
-                "Local checks passed. Configured machines include {}.",
-                names.join(", ")
-            );
-            return true;
-        }
         if data.get("goes").is_some() {
             if let Some(n) = data["goes"].as_str() {
                 println!("Would start on {n} now")
@@ -25,6 +17,11 @@ pub fn present(data: &Value) -> bool {
                 println!("Waiting for capacity")
             } else {
                 println!("No eligible machine")
+            }
+            if rows.iter().any(|m| m["can"] == true) {
+                println!(
+                    "From the queue alone. `cfleet doctor` also asks the machines, for example about battery."
+                )
             }
             for row in rows {
                 let name = text(&row["name"]);
@@ -55,7 +52,7 @@ pub fn present(data: &Value) -> bool {
                     "offline"
                 } else if m["mine"].is_object() {
                     "reserved"
-                } else if m["free"] == true {
+                } else if m["preferred"] == true {
                     "preferred"
                 } else {
                     "enabled"
@@ -64,6 +61,9 @@ pub fn present(data: &Value) -> bool {
                     "{name:<16} {state:<10} {}/{} threads   {} running   {} waiting",
                     m["threads"], m["capacity"], m["running"], m["queued"]
                 );
+                if let Some(why) = m["problem"].as_str() {
+                    println!("  {why}")
+                }
                 if let (Some(busy), Some(cores), Some(memory)) = (
                     m["cores_used"].as_f64(),
                     m["cores"].as_u64(),
@@ -114,7 +114,8 @@ pub fn present(data: &Value) -> bool {
     }
     if let Some(count) = data["attempts"].as_u64() {
         println!(
-            "{count} attempts   {} waiting   {} running",
+            "{count} job{}   {} waiting   {} running",
+            if count == 1 { "" } else { "s" },
             seconds(&data["wait_ms"]),
             seconds(&data["run_ms"])
         );

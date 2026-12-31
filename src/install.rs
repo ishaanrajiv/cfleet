@@ -25,6 +25,15 @@ fn root(prefix: Option<PathBuf>) -> Result<PathBuf> {
         None => Ok(PathBuf::from(env::var_os("HOME").context("no HOME")?).join(".local")),
     }
 }
+/// Where an installed build keeps the workers that came with it.
+pub fn workers(exe: &Path) -> Option<PathBuf> {
+    let versions = exe.parent()?;
+    (versions.file_name()? == "versions").then(|| {
+        versions
+            .with_file_name("workers")
+            .join(exe.file_name().unwrap())
+    })
+}
 fn managed(path: &Path, versions: &Path) -> Result<Option<String>> {
     if !path.is_symlink() {
         ensure!(
@@ -123,7 +132,26 @@ pub fn apply(o: Install) -> Result<()> {
             let temp = tempfile::NamedTempFile::new_in(&versions)?;
             fs::copy(&exe, temp.path())?;
             fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755))?;
-            temp.persist_noclobber(path)?;
+            temp.persist_noclobber(&path)?;
+        }
+        let from = exe.canonicalize()?.with_file_name("workers");
+        let to = workers(&path).unwrap();
+        if from.is_dir() && !to.try_exists()? {
+            mkdir(to.parent().unwrap())?;
+            let temp = tempfile::tempdir_in(to.parent().unwrap())?;
+            for name in [
+                "linux-x86_64",
+                "linux-aarch64",
+                "macos-aarch64",
+                "macos-x86_64",
+            ] {
+                let build = from.join(name).join("cfleet");
+                if build.is_file() {
+                    fs::create_dir(temp.path().join(name))?;
+                    fs::copy(build, temp.path().join(name).join("cfleet"))?;
+                }
+            }
+            fs::rename(temp.keep(), to)?;
         }
         digest
     };
@@ -137,8 +165,12 @@ pub fn apply(o: Install) -> Result<()> {
         let skill = dir.join("cfleet");
         mkdir(&dir)?;
         fs::create_dir(&skill).context("skill must have a new directory")?;
-        fs::File::create_new(skill.join("SKILL.md"))?
-            .write_all(include_bytes!("../skills/cfleet/SKILL.md"))?;
+        for (name, text) in [
+            ("SKILL.md", include_str!("../skills/cfleet/SKILL.md")),
+            ("SETUP.md", include_str!("../skills/cfleet/SETUP.md")),
+        ] {
+            fs::File::create_new(skill.join(name))?.write_all(text.as_bytes())?;
+        }
     }
     if current.as_ref() != Some(&version) {
         if !rollback && let Some(old) = current {
@@ -151,5 +183,15 @@ pub fn apply(o: Install) -> Result<()> {
         save(&history_path, &history)?;
     }
     println!("{} -> {version}", launcher.display());
+    let on_path = env::var_os("PATH").is_some_and(|p| {
+        env::split_paths(&p).any(|d| d.canonicalize().ok() == bin.canonicalize().ok())
+    });
+    if !on_path {
+        println!(
+            "{} isn't in your PATH. Call cfleet by its full path, or add this line to ~/.zshrc or ~/.bashrc and open a new terminal:\n  export PATH=\"{}:$PATH\"",
+            bin.display(),
+            bin.display()
+        );
+    }
     Ok(())
 }

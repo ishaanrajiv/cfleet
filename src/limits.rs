@@ -13,6 +13,8 @@ pub struct Limits {
     pub min_disk_gb: u64,
     pub max_cache_gb: u64,
     pub mains_only: bool,
+    /// Being on battery doesn't matter here.
+    pub battery_ok: bool,
     pub battery_grace_secs: Option<u64>,
     pub max_heat: Option<u32>,
     pub away_secs: Option<u64>,
@@ -109,7 +111,8 @@ fn rule(text: &str) -> Option<bool> {
     None
 }
 /// A machine on battery starts nothing, unless the job says otherwise.
-const CHARGER: &str = "the charger. The machine is on battery, and --lid-ok starts the job anyway";
+const CHARGER: &str =
+    "the charger. The machine is on battery, and --on-battery starts the job anyway";
 const MAINS_ONLY: &str = "the charger. The machine is set to run nothing on battery";
 impl Reading {
     pub fn observe(l: &Limits) -> Self {
@@ -214,7 +217,7 @@ impl Policy {
         {
             return Stop;
         }
-        if r.battery && (l.mains_only || (!running && !self.lid_ok)) {
+        if r.battery && (l.mains_only || (!running && !self.lid_ok && !l.battery_ok)) {
             return Wait(if l.mains_only { MAINS_ONLY } else { CHARGER });
         }
         if l.max_heat.is_some_and(|max| r.heat > max) {
@@ -417,7 +420,12 @@ pub fn probe(home: &Path, pool: &Pool, machines: &mut [Value]) {
                 })();
                 match result {
                     Ok(Value::Object(fields)) => row.as_object_mut().unwrap().extend(fields),
-                    _ => row["on"] = json!(false),
+                    _ => {
+                        row["on"] = json!(false);
+                        if let Some(host) = &m.ssh {
+                            row["problem"] = json!(setup::why_offline(home, host, &m.os));
+                        }
+                    }
                 }
             });
         }
@@ -484,6 +492,9 @@ mod tests {
         };
         assert_eq!(p.decide(&r, false), Wait(CHARGER));
         assert_eq!(p.decide(&r, true), Run);
+        p.limits.battery_ok = true;
+        assert_eq!(p.decide(&r, false), Run);
+        p.limits.battery_ok = false;
         p.lid_ok = true;
         assert_eq!(p.decide(&r, false), Run);
         p.limits.mains_only = true;

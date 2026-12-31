@@ -1,34 +1,40 @@
 #!/bin/sh
-# Build a release archive for this host in target/package, with its checksum.
-# --draft allows one without the project's license, for local tests only.
+# Make release archives in target/package from the executables in target/dist.
+# Each has its own platform's cfleet, and in workers/ the builds for all others,
+# so a coordinator can use any machine. Collect the macOS ones from a Mac first.
+# --partial allows missing platforms, for local tests only.
 set -eu
 cd "$(dirname "$0")/.."
-case "$(uname -sm)" in
-    "Linux x86_64") platform=linux-x86_64 ;;
-    "Linux aarch64") platform=linux-aarch64 ;;
-    "Darwin arm64") platform=macos-aarch64 ;;
-    "Darwin x86_64") platform=macos-x86_64 ;;
-    *) echo "unsupported host" >&2; exit 1 ;;
-esac
-if ! ls LICENSE* >/dev/null 2>&1 && [ "${1:-}" != --draft ]; then
-    echo "The project has no license yet. Add one, or pass --draft for a local test." >&2
-    exit 1
-fi
-# Panic messages hold source paths. Leave the builder's folders out of them.
-separator=$(printf '\037')
-CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/build${separator}--remap-path-prefix=$PWD=/build/cfleet" \
-    cargo build --release --locked -j "${CARGO_BUILD_JOBS:-4}"
-if LC_ALL=C grep -aqF "$HOME/" target/release/cfleet; then
-    echo "The build contains paths of this account." >&2
-    exit 1
-fi
-name="cfleet-$(target/release/cfleet --version | cut -d ' ' -f 2)-$platform"
-rm -rf "target/package/$name"
-mkdir -p "target/package/$name"
-cp target/release/cfleet README.md SECURITY.md "target/package/$name/"
-cp LICENSE* "target/package/$name/" 2>/dev/null || :
-scripts/notices > "target/package/$name/THIRD-PARTY-NOTICES.txt"
+all="linux-x86_64 linux-aarch64 macos-aarch64 macos-x86_64"
+for platform in $all; do
+    if [ ! -f "target/dist/$platform/cfleet" ] && [ "${1:-}" != --partial ]; then
+        echo "target/dist/$platform/cfleet is missing. scripts/build makes it on the right system." >&2
+        exit 1
+    fi
+done
+rm -rf target/package
+mkdir -p target/package
+scripts/notices > target/package/notices
+for platform in $all; do
+    [ -f "target/dist/$platform/cfleet" ] || continue
+    name="cfleet-$platform"
+    dir="target/package/$name"
+    mkdir -p "$dir/workers"
+    install -m 755 "target/dist/$platform/cfleet" "$dir/cfleet"
+    cp LICENSE README.md SECURITY.md CHANGELOG.md "$dir/"
+    cp target/package/notices "$dir/THIRD-PARTY-NOTICES.txt"
+    for other in $all; do
+        [ "$other" != "$platform" ] && [ -f "target/dist/$other/cfleet" ] || continue
+        mkdir "$dir/workers/$other"
+        install -m 755 "target/dist/$other/cfleet" "$dir/workers/$other/cfleet"
+    done
+    # Without the builder's account name. GNU tar and macOS tar say it differently.
+    if tar --version | grep -q GNU; then owner="--owner=0 --group=0 --numeric-owner"; else owner="--uid 0 --gid 0 --uname root --gname wheel"; fi
+    # shellcheck disable=SC2086
+    tar $owner -czf "target/package/$name.tar.gz" -C target/package "$name"
+    rm -r "$dir"
+done
+rm target/package/notices
 cd target/package
-tar -czf "$name.tar.gz" "$name"
-if command -v sha256sum >/dev/null; then sha256sum "$name.tar.gz"; else shasum -a 256 "$name.tar.gz"; fi > "$name.tar.gz.sha256"
-cat "$name.tar.gz.sha256"
+if command -v sha256sum >/dev/null; then sha256sum -- *.tar.gz; else shasum -a 256 -- *.tar.gz; fi > SHA256SUMS
+cat SHA256SUMS

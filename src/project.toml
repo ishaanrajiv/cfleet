@@ -1,0 +1,15 @@
+
+# Everything here is optional. Each setting is explained at
+# https://github.com/ishaanrajiv/cfleet/blob/main/docs/configuration.md
+
+# Folders and files that never leave this machine. Everything else is sent,
+# including files that git ignores or doesn't track.
+# skip = ["private", "data"]
+
+# Commands that work on other Linux machines, as a regular expression.
+# Without it, jobs run on this machine, on Macs, or where --on says.
+# linux = '^(cargo|npm) '
+
+# Commands that need a tool, by its name in a machine's `has`.
+# [needs]
+# rust = '^cargo '

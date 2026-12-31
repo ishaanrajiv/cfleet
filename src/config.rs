@@ -18,30 +18,51 @@ pub fn mkdir(path: &Path) -> Result<()> {
         .create(path)?;
     Ok(())
 }
-pub fn init(dir: &Path, project: bool) -> Result<i32> {
+pub fn init(dir: &Path, project: bool, json: bool) -> Result<i32> {
     let (path, data) = if project {
         let dir = env::current_dir()?;
         let name = dir
             .file_name()
             .and_then(|s| s.to_str())
             .context("need a project directory")?;
+        // A folder may be called what a project may not.
+        let name: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let name = name.trim_matches(['-', '_']);
         valid(name)?;
-        (PathBuf::from("cfleet.toml"), format!("name = {name:?}\n"))
+        (
+            PathBuf::from("cfleet.toml"),
+            format!("name = {name:?}\n{}", include_str!("project.toml")),
+        )
     } else {
         mkdir(dir)?;
-        (
-            dir.join("machines.toml"),
-            format!(
-                "local = \"local\"\n\n[machine.local]\nos = \"{}\"\nthreads = 4\nslots = 2\n",
-                env::consts::OS
-            ),
-        )
+        (dir.join("machines.toml"), inventory())
     };
     fs::File::create_new(&path)
         .with_context(|| format!("create {}", path.display()))?
         .write_all(data.as_bytes())?;
-    println!("Created {}", path.display());
+    if json {
+        output(json!({"created":path}), true)
+    } else {
+        println!("Created {}", path.display());
+    }
     Ok(0)
+}
+pub fn inventory() -> String {
+    let cores = thread::available_parallelism().map_or(1, |n| n.get()) as u32;
+    format!(
+        "local = \"local\"\n\n[machine.local]\nos = {:?}\nthreads = {} # of {cores}\nslots = 2\n",
+        env::consts::OS,
+        setup::share(cores)
+    )
 }
 pub fn valid(name: &str) -> Result<()> {
     ensure!(
@@ -62,7 +83,7 @@ pub struct Pool {
     pub local: String,
     pub machine: Map<String, Machine>,
 }
-fn ssh_alias(host: &str) -> bool {
+pub fn ssh_alias(host: &str) -> bool {
     !host.is_empty()
         && !host.starts_with('-')
         && host
@@ -109,7 +130,10 @@ impl Pool {
     pub fn load(dir: &Path) -> Result<Self> {
         let raw = fs::read_to_string(dir.join("machines.toml"))
             .context("read machines.toml (run cfleet init first)")?;
-        let pool: Self = toml::from_str(&raw)?;
+        Self::parse(&raw)
+    }
+    pub fn parse(raw: &str) -> Result<Self> {
+        let pool: Self = toml::from_str(raw)?;
         pool.check(&pool.local)?;
         if let Some(host) = &pool.coordinator {
             ensure!(ssh_alias(host), "invalid coordinator SSH alias");
@@ -135,6 +159,10 @@ impl Pool {
                     .job_memory_gb
                     .is_none_or(|n| m.limits.systemd_scope && gigabytes(n)),
                 "{name}: job_memory_gb is a number of GB above 0, and needs systemd_scope"
+            );
+            ensure!(
+                !(m.limits.mains_only && m.limits.battery_ok),
+                "{name}: choose mains_only or battery_ok"
             );
             if *name == pool.local {
                 ensure!(
@@ -219,8 +247,20 @@ impl Project {
             .ancestors()
             .find(|d| d.join("cfleet.toml").is_file())
             .context("no cfleet.toml in this project")?;
-        let p: Self = toml::from_str(&fs::read_to_string(root.join("cfleet.toml"))?)?;
+        let mut p: Self = toml::from_str(&fs::read_to_string(root.join("cfleet.toml"))?)?;
         valid(&p.name)?;
+        // What is written another way would match nothing, and be sent.
+        for s in &mut p.skip {
+            let path: PathBuf = Path::new(s.trim_matches('/')).components().collect();
+            let path = path.strip_prefix(".").unwrap_or(&path);
+            ensure!(
+                path.components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                    && path != Path::new(""),
+                "skip: {s:?} isn't a path inside the project"
+            );
+            *s = path.to_str().context("skip")?.to_owned();
+        }
         for r in p
             .needs
             .values()

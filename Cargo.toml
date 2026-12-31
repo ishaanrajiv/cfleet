@@ -4,7 +4,8 @@ version = "0.1.0-dev"
 edition = "2024"
 publish = false
 license = "MIT"
-description = "Schedule work across your own machines"
+description = "Run builds, tests and other commands across your own machines"
+repository = "https://github.com/ishaanrajiv/cfleet"
 
 [[bin]]
 name = "cfleet"
@@ -22,3 +23,6 @@ shlex = "2"
 tempfile = "3"
 toml = "1"
 walkdir = "2"
+
+[profile.release]
+strip = true
