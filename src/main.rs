@@ -479,9 +479,51 @@ fn output(data: Value, as_json: bool) {
         }
     }
 }
+/// Say that something went wrong in cfleet itself, not in a job's command, and
+/// keep it in errors.jsonl. A failure to write is no reason to fail.
+fn fault(message: &str) {
+    eprintln!("cfleet: {message}");
+    keep_fault(message);
+}
+fn keep_fault(message: &str) {
+    let write = || -> Result<()> {
+        let dir = home()?;
+        // Other machines have no settings, and get no files outside their cache.
+        if !dir.join("machines.toml").try_exists()? {
+            return Ok(());
+        }
+        let path = dir.join("errors.jsonl");
+        if fs::metadata(&path).is_ok_and(|m| m.len() > 4 * 1024 * 1024) {
+            fs::rename(&path, dir.join("errors.old.jsonl"))?;
+        }
+        let mut line = serde_json::to_vec(&json!({
+            "time": now(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "pid": std::process::id(),
+            "folder": env::current_dir().ok(),
+            "action": env::args().nth(1),
+            "message": message,
+        }))?;
+        line.push(b'\n');
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::File::options()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)?
+            .write_all(&line)?;
+        Ok(())
+    };
+    let _ = write();
+}
 fn main() {
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        usual(info);
+        keep_fault(&info.to_string());
+    }));
     let code = entry().unwrap_or_else(|e| {
-        eprintln!("cfleet: {e:#}");
+        fault(&format!("{e:#}"));
         1
     });
     std::process::exit(code);
@@ -515,7 +557,12 @@ fn entry() -> Result<i32> {
     {
         args.insert(i, "--machine".into());
     }
-    let Cli { mut action, json } = Cli::parse_from(&args);
+    let Cli { mut action, json } = Cli::try_parse_from(&args).unwrap_or_else(|e| {
+        if e.use_stderr() {
+            keep_fault(&e.to_string());
+        }
+        e.exit()
+    });
     if matches!(action, Action::Check) {
         return handoff::check_worker();
     }
@@ -648,7 +695,7 @@ fn entry() -> Result<i32> {
             if let Some(mode) = mode {
                 let root = PathBuf::from(lane).canonicalize()?;
                 ensure!(root.is_dir(), "expected project folder");
-                let mut p = if root.join("cfleet.toml").try_exists()? {
+                let mut p = if manifest(&root).is_some() {
                     Project::load(Some(&root))?.1
                 } else {
                     Project::default()

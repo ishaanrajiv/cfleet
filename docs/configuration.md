@@ -30,6 +30,10 @@ Lower order wins. Each machine has a total thread budget and a slot limit. A job
 
 A Mac on battery starts no jobs. They wait for the charger or go to another machine, and what already runs goes on. `--on-battery` starts one job anyway. In the machine's limits, `battery_ok = true` makes that the rule. With `mains_only = true` not even `--on-battery` starts a job there, and a running job pauses and is stopped after `battery_grace_secs` (300 by default) without the charger.
 
+Lanes are kept under `~/.cache/cfleet/mirrors`, in folders with hashed names. Set `mirrors = "work"` for a machine to keep them in `~/work/<project>-<lane>` there, for example because other scripts open what was built. A folder that already has that name becomes the lane: its files are replaced by the project's, and what builds left in it stays.
+
+Set top-level `project_file = "other.toml"` if your projects already keep these settings under another name. `cfleet.toml` wins where a folder has both.
+
 An optional `[machine.builder.limits]` table supports `min_memory_percent`, `min_disk_gb`, `max_cache_gb`, `cores` and `max_jobs`. The last two let measured CPU demand admit additional work. Linux narrows CPU affinity to the allocation and can also use `systemd_scope = true` on a host with a working user manager. With it, `job_memory_gb = 8` limits what one job may hold, plus a quarter as much in swap. A job that reaches its limit ends with exit code 249 and says why. `--memory 12` sets another limit for one job. On macOS, `max_heat`, `max_restarts`, `away_secs` and `present_slots` control heat, graphics and owner activity. Set `keep_awake = true` to request an idle sleep assertion or `qos = "background"` to clamp ordinary jobs during owner activity. A configured `activity_file` must contain `idle` and be refreshed within 30 seconds.
 
 Set `leaves = true` for an intermittent worker only when jobs can be replayed after losing the SSH connection. The default is to stop and return 255 on connection loss. An unacknowledged attempt goes into `unconfirmed/` and is excluded from later result collection. For a replayable job without a completion record, the coordinator waits for the previous heartbeat lease to expire before retrying. Set top-level `offline_wait_secs` to adjust the default 180-second retry window for unreachable workers.
@@ -98,6 +102,8 @@ cfleet api status
 - `avoid` is a temporary project preference that also applies to waiting jobs. An explicit pin or a sole eligible machine still works. `free` prefers a machine across projects. An owner reservation clears that preference.
 - Changed regular files in `out/` come back to the caller under `out/<lane>/` after the command. Use `--fetch all` for all results. Concurrent returns to the same path are serialized. The last return replaces an unchanged output from an earlier job. A newer local edit blocks replacement. A failed transfer leaves a receipt for `cfleet fetch <lane>`. Exit 249 denotes a job ended at its memory limit, 252 a missing result, 253 an exhausted send retry. Check the ledger's ending because the command can return those same codes.
 - Jobs can restart. Only use restartable commands. The [security notes](../SECURITY.md) describe trust, retention and operating limits.
+
+What goes wrong in cfleet itself, rather than in a job's command, is kept in `~/.config/cfleet/errors.jsonl`: refused options, unreadable settings, lost connections, failed transfers and crashes. Each line has the time, the version, the folder and the message.
 
 ## Versions and rollback
 

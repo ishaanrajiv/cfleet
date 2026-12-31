@@ -4,7 +4,7 @@ Versions follow [semantic versioning](https://semver.org). Before 1.0, a minor v
 
 Use builds of one version on all sides. `cfleet` sends its own build to the other machines, so updating the coordinator is enough.
 
-## Unreleased
+## 0.1.0 (2027-01-01)
 
 The first public version.
 
@@ -12,4 +12,6 @@ The first public version.
 - `cfleet add` checks a machine and adds it. `cfleet doctor` checks all of them and says how to fix what fails.
 - A read-only API for dashboards and agents: `cfleet api` prints its documents, `cfleet serve` offers them over HTTP, with events and Prometheus metrics.
 - `cfleet guide` prints instructions for agents.
+- `mirrors` keeps lanes in readable folders of your choice on a machine.
+- `project_file` reads project settings kept under another name. `errors.jsonl` records what went wrong in cfleet itself.
 - Release archives for four platforms, each with the builds for the others.

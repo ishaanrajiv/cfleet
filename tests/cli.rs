@@ -211,6 +211,43 @@ fn success(o: Output) -> String {
     String::from_utf8(o.stdout).unwrap()
 }
 #[test]
+fn another_project_file_and_kept_errors() {
+    let l = Lab::new();
+    let settings = l.dir.join("state/machines.toml");
+    fs::rename(l.project.join("cfleet.toml"), l.project.join("old.toml")).unwrap();
+    assert!(!l.cmd(&["lane", "x"]).output().unwrap().status.success());
+    assert!(
+        !l.cmd(&["run", "x", "--no-such-option", "true"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let kept = fs::read_to_string(settings.with_file_name("errors.jsonl")).unwrap();
+    let kept: Vec<Value> = kept
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(kept.len(), 2);
+    assert!(
+        kept[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no cfleet.toml")
+    );
+    assert!(
+        kept[1]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--no-such-option")
+    );
+    let old = fs::read_to_string(&settings).unwrap();
+    fs::write(&settings, format!("project_file = 'old.toml'\n{old}")).unwrap();
+    assert!(l.cmd(&["lane", "x"]).output().unwrap().status.success());
+    fs::write(l.project.join("cfleet.toml"), "name = 5").unwrap();
+    assert!(!l.cmd(&["lane", "x"]).output().unwrap().status.success());
+}
+#[test]
 fn isolated_initialization() {
     let l = Lab::new();
     l.ok(&["doctor"]);
@@ -3269,4 +3306,39 @@ fn a_machine_that_leaves_is_noticed_and_comes_back() {
     assert!(m["cpu"]["used_cores"].is_null() && m["cpu"]["cores"].is_number());
     assert!(m["connection"]["last_seen_at"].is_string());
     assert!(m["connection"]["next_check_at"].as_str() > m["connection"]["checked_at"].as_str());
+}
+
+#[test]
+fn lanes_in_a_folder_of_choice() {
+    let l = Lab::new();
+    let cfg = l.dir.join("state/machines.toml");
+    let base = fs::read_to_string(&cfg).unwrap();
+    let machine = |extra: &str| fs::write(&cfg, format!("{base}{extra}")).unwrap();
+    machine("mirrors = '../out'\n");
+    assert!(!l.cmd(&["status"]).output().unwrap().status.success());
+    machine("mirrors = 'dev/mirrors'\n");
+    // A folder from before is taken over: its build stays, its old source goes.
+    let lane = l.dir.join("user/dev/mirrors/work-app");
+    fs::create_dir_all(lane.join("build")).unwrap();
+    fs::write(lane.join("build/kept"), "warm").unwrap();
+    fs::write(lane.join("stale"), "old").unwrap();
+    fs::write(l.project.join("source"), "new").unwrap();
+    l.ok(&[
+        "run",
+        "app",
+        "cat build/kept source && test ! -e stale && echo app > build/app",
+    ]);
+    assert_eq!(fs::read_to_string(lane.join("build/app")).unwrap(), "app\n");
+    assert_eq!(l.ok(&["run", "app", "--quick", "cat build/app"]), "app\n");
+    // The lane that made room is one cfleet made, and only that.
+    let mine = lane.with_file_name("not-a-lane");
+    fs::create_dir(&mine).unwrap();
+    machine("mirrors = 'dev/mirrors'\nlimits={min_disk_gb=4000000000}\n");
+    let job = l.start(&["run", "other", "true"]);
+    l.until(|| !lane.exists());
+    assert!(mine.exists());
+    unsafe {
+        libc::kill(job.0.id() as i32, libc::SIGTERM);
+    }
+    assert_eq!(job.code(), 143);
 }

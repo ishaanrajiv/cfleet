@@ -710,10 +710,18 @@ pub fn sweep(base: &Path) {
 
 // Only private mirrors with a usage marker are eligible. Never evict receipts,
 // results, or directories a user supplied to the low-level queue.
-pub fn prune(base: &Path, keep: &str, budget: u64, min_disk_gb: u64) -> Result<()> {
+pub fn prune(
+    base: &Path,
+    keep: &str,
+    elsewhere: Option<&Path>,
+    budget: u64,
+    min_disk_gb: u64,
+) -> Result<()> {
     let marks = base.join("usage");
     mkdir(&marks)?;
-    fs::write(marks.join(keep), [])?;
+    // The mark says where the lane is, if it isn't under mirrors/.
+    let place = elsewhere.map_or(&[][..], |p| p.as_os_str().as_encoded_bytes());
+    fs::write(marks.join(keep), place)?;
     if budget == 0 && min_disk_gb == 0 {
         return Ok(());
     }
@@ -727,7 +735,18 @@ pub fn prune(base: &Path, keep: &str, budget: u64, min_disk_gb: u64) -> Result<(
         if name.len() != 41 || !name.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
             continue;
         }
-        let dir = base.join("mirrors").join(&name);
+        let place = fs::read_to_string(item.path())?;
+        let (dir, lock) = match Path::new(&place) {
+            p if p.is_absolute() => {
+                let home = PathBuf::from(env::var_os("HOME").context("no HOME")?);
+                let Ok(folder) = p.strip_prefix(&home) else {
+                    continue;
+                };
+                let lock = hash(folder.as_os_str().as_encoded_bytes());
+                (p.to_owned(), lock)
+            }
+            _ => (base.join("mirrors").join(&name), name.clone()),
+        };
         if dir.is_symlink() || !dir.is_dir() {
             continue;
         }
@@ -741,11 +760,11 @@ pub fn prune(base: &Path, keep: &str, budget: u64, min_disk_gb: u64) -> Result<(
             .sum::<u64>();
         total += size;
         if name != keep {
-            entries.push((item.metadata()?.modified()?, name, dir, inputs, size));
+            entries.push((item.metadata()?.modified()?, name, dir, inputs, size, lock));
         }
     }
     entries.sort_unstable();
-    for (_, name, dir, inputs, size) in entries {
+    for (_, name, dir, inputs, size, lock) in entries {
         if (budget == 0 || total <= budget)
             && (min_disk_gb == 0
                 || limits::Reading::observe(&limits::Limits {
@@ -760,7 +779,7 @@ pub fn prune(base: &Path, keep: &str, budget: u64, min_disk_gb: u64) -> Result<(
         let lock = fs::File::options()
             .append(true)
             .create(true)
-            .open(base.join("locks").join(&name))?;
+            .open(base.join("locks").join(&lock))?;
         if lock.try_lock().is_err() {
             continue;
         }
