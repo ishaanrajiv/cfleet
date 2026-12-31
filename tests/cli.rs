@@ -1772,6 +1772,7 @@ fn linux_quota_is_applied_to_the_allocated_width() {
         &shim,
         r#"#!/bin/sh
 set -eu
+test "$1" != "--help" || { echo "  --expand-environment=BOOL"; exit; }
 test "$1" = "--user"
 test "$2" = "--scope"
 while test "$1" != "--"; do echo "$1" >> "$LAB/scope"; shift; done
@@ -1786,6 +1787,11 @@ exec "$@"
         fs::read_to_string(l.dir.join("scope"))
             .unwrap()
             .contains("CPUQuota=300%")
+    );
+    assert!(
+        fs::read_to_string(l.dir.join("scope"))
+            .unwrap()
+            .contains("--expand-environment=no")
     );
     assert!(
         !fs::read_to_string(l.dir.join("scope"))
@@ -1823,6 +1829,7 @@ fn a_job_over_its_memory_limit_says_so() {
         (
             "systemd-run",
             r#"#!/bin/sh
+test "$1" != "--help" || { echo "  --expand-environment=BOOL"; exit; }
 while test "$1" != "--"; do echo "$1" >> "$LAB/scope"; shift; done
 shift
 exec "$@"
@@ -2586,4 +2593,29 @@ fn here_reads_the_callers_terminal() {
     drop(input);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("got=hello"), "{text}");
+}
+
+// The clamp is a program of the system, so only a real Mac tells whether it runs.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_job_is_clamped_while_the_owner_is_active() {
+    let l = Lab::new();
+    let p = l.dir.join("state/machines.toml");
+    let pool = fs::read_to_string(&p).unwrap();
+    let out = |limits: &str| {
+        fs::write(
+            &p,
+            format!("{pool}limits={{away_secs=999999999{limits}}}\n"),
+        )
+        .unwrap();
+        let priority = "ps -o pri= -p $$; exit 3";
+        let o = l
+            .cmd(&["here", "--lid-ok", "--", "/bin/sh", "-c", priority])
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(3), "{o:?}");
+        let s = String::from_utf8(o.stdout).unwrap();
+        s.trim().parse::<i32>().unwrap()
+    };
+    assert!(out(",qos='background'") < out(""));
 }

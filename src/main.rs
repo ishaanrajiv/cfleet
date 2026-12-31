@@ -219,7 +219,7 @@ struct Direct {
 #[derive(Args)]
 struct Here {
     /// GB this job may hold, in place of the machine's job_memory_gb
-    #[arg(long,value_parser=memory)]
+    #[arg(long,env="CFLEET_MEMORY",value_parser=memory)]
     memory: Option<f64>,
     /// Owner's explicit permission for this job to use one reserved machine
     #[arg(long)]

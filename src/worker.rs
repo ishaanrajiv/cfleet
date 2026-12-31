@@ -91,6 +91,16 @@ impl Pulse {
         }
     }
 }
+// Since version 254 it replaces $NAME and ${NAME} in the command by itself,
+// before the shell sees it, unless told not to. Older ones don't know the option.
+fn expands_variables() -> bool {
+    Command::new("systemd-run")
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("--expand-environment"))
+}
 // systemd keeps a scope that ended at its memory limit, with the reason, until
 // it is told to forget it. Any other is gone once its last process is.
 fn out_of_memory(unit: &str) -> bool {
@@ -166,7 +176,7 @@ pub fn execute(
         && req.policy.present(&monitor.reading)
         && let Some(qos) = &req.policy.limits.qos
     {
-        let mut clamp = Command::new("/usr/bin/taskpolicy");
+        let mut clamp = Command::new("/usr/sbin/taskpolicy");
         clamp
             .arg("-c")
             .arg(qos)
@@ -183,6 +193,9 @@ pub fn execute(
         scope
             .args(["--user", "--scope", "--quiet", "-p"])
             .arg(format!("CPUQuota={}%", u64::from(req.threads) * 100));
+        if expands_variables() {
+            scope.arg("--expand-environment=no");
+        }
         if let Some(gb) = memory {
             let name = format!("cfleet-{}-{}.scope", std::process::id(), now());
             scope
