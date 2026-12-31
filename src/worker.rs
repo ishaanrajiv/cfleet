@@ -680,7 +680,6 @@ pub fn platform(uname: &str) -> Option<(&'static str, &'static str)> {
         "Linux x86_64" => ("linux", "x86_64"),
         "Linux aarch64" => ("linux", "aarch64"),
         "Darwin arm64" => ("macos", "aarch64"),
-        "Darwin x86_64" => ("macos", "x86_64"),
         _ => return None,
     })
 }

@@ -8,8 +8,7 @@ These were also tried on real systems, last on 2026-12-31:
 | --- | --- | --- |
 | Linux, x86-64 | yes | yes, over SSH on the same host |
 | macOS 27, Apple silicon | yes | yes, from Linux, with Apple's own rsync |
-| Linux, Arm64 | the program starts, under emulation | no |
-| macOS, Intel | builds only | no |
+| Linux, Arm64 | yes, on GitHub's machines | no |
 
 On the Mac this included results and exit codes, builds that notice edits, cancelling, taking the machine back, a dropped connection, waiting for the charger, and giving way while its owner is active. On Linux it included a job that reached its memory limit under a real systemd.
 

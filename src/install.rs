@@ -139,12 +139,7 @@ pub fn apply(o: Install) -> Result<()> {
         if from.is_dir() && !to.try_exists()? {
             mkdir(to.parent().unwrap())?;
             let temp = tempfile::tempdir_in(to.parent().unwrap())?;
-            for name in [
-                "linux-x86_64",
-                "linux-aarch64",
-                "macos-aarch64",
-                "macos-x86_64",
-            ] {
+            for name in ["linux-x86_64", "linux-aarch64", "macos-aarch64"] {
                 let build = from.join(name).join("cfleet");
                 if build.is_file() {
                     fs::create_dir(temp.path().join(name))?;

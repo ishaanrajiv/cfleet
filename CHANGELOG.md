@@ -14,4 +14,4 @@ The first public version.
 - `cfleet guide` prints instructions for agents.
 - `mirrors` keeps lanes in readable folders of your choice on a machine.
 - `project_file` reads project settings kept under another name. `errors.jsonl` records what went wrong in cfleet itself.
-- Release archives for four platforms, each with the builds for the others.
+- Release archives for Linux on x86-64 and Arm64 and for macOS on Apple silicon, each with the builds for the others. Intel Macs are not supported.

@@ -153,7 +153,7 @@ pub fn reach(host: &str) -> std::result::Result<Found, Problem> {
             Problem::new(
                 "platform",
                 format!("{first} isn't supported"),
-                "Use Linux or macOS on x86-64 or Arm64",
+                "Use Linux on x86-64 or Arm64, or a Mac with Apple silicon",
             )
         } else {
             shell()
