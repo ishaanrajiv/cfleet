@@ -12,6 +12,27 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+// The standard ones panic when nobody reads the output any more, as after
+// `cfleet run ... 2>&1 | head -1`, and that would take the job along.
+macro_rules! print {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = write!(std::io::stdout(), $($t)*);
+    }};
+}
+macro_rules! println {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($t)*);
+    }};
+}
+macro_rules! eprintln {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($t)*);
+    }};
+}
+
 mod api;
 mod capacity;
 mod classify;
