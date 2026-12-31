@@ -64,10 +64,10 @@ pub struct Reading {
     pub playing: bool,
     pub unavailable: bool,
 }
-fn capture(cmd: &str, args: &[&str]) -> String {
+pub fn capture(cmd: &str, args: &[&str]) -> String {
     // Several of these are in /usr/sbin, which a scheduled job's PATH may lack.
     let mut path = env::var_os("PATH").unwrap_or_default();
-    path.push(":/usr/bin:/bin:/usr/sbin:/sbin");
+    path.push(":/usr/bin:/bin:/usr/sbin:/sbin:/usr/lib/wsl/lib");
     Command::new(cmd)
         .env("PATH", path)
         .args(args)
@@ -114,6 +114,17 @@ fn rule(text: &str) -> Option<bool> {
 const CHARGER: &str =
     "the charger. The machine is on battery, and --on-battery starts the job anyway";
 const MAINS_ONLY: &str = "the charger. The machine is set to run nothing on battery";
+/// A stable word for what a job waits for.
+pub fn code(why: &str) -> &'static str {
+    match why {
+        CHARGER | MAINS_ONLY => "on_battery",
+        "thermal pressure" => "heat",
+        "free memory" => "low_memory",
+        "free disk" => "low_disk",
+        "foreground application" => "in_use",
+        _ => "owner_active",
+    }
+}
 impl Reading {
     pub fn observe(l: &Limits) -> Self {
         Self::sample(l, env::consts::OS, Path::new("/"), capture)
@@ -346,7 +357,7 @@ impl Monitor {
         &self.decision
     }
 }
-fn cpu_ticks() -> Option<(u64, u64)> {
+pub fn cpu_ticks() -> Option<(u64, u64)> {
     let text = fs::read_to_string("/proc/stat").ok()?;
     parse_ticks(&text)
 }

@@ -87,8 +87,10 @@ cfleet avoid builder --off
 cfleet free builder --hours 2
 cfleet free auto
 cfleet ledger 24 --ends --files --repeats
+cfleet api status
 ```
 
+- `api` and `serve` give the same facts as documented JSON, with the state of each machine. See [the API](api.md). With a `coordinator`, `api` asks it, and `serve` runs there.
 - `mine` blocks new ordinary admissions. Quick inspection can still run. A bare delay means minutes, fractional units such as `1.5h` work, and the reservation period starts at the deadline. With `--in`, a job expected to overrun seeks a replacement slot first. The estimate uses successful attempts from the past 14 days. Unknown durations run up to the deadline. `--now` requests cancellation immediately. The supervisor polls for changes. Network delays can affect enforcement.
 - `--alone` empties a machine. Consecutive exclusive jobs follow each other directly for up to 5 minutes, so it is emptied once.
 - `--owner` prioritizes work. `--allowed "reason"` records the owner's permission for one job to use a reserved machine. If several are reserved, select one with `--on`. A later owner deadline applies to this job too.

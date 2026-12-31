@@ -650,7 +650,7 @@ pub fn control(home: &Path, pool: &Pool, action: Action, as_json: bool) -> Resul
                         let running:Vec<_>=s.jobs.iter().filter(|j|j.machine.as_ref()==Some(n)).collect();
                         let waiting=s.jobs.iter().filter(|j|j.machine.is_none()&&s.preferred(j).contains(n)).count();
                         json!({
-                            "name":n,"queued":s.jobs.iter().filter(|j|j.machine.is_none()&&s.preferred(j).first()==Some(n)).count(),
+                            "name":n,"os":m.os,"queued":s.jobs.iter().filter(|j|j.machine.is_none()&&s.preferred(j).first()==Some(n)).count(),
                             "longest_wait":s.jobs.iter().filter(|j|j.machine.is_none()&&s.preferred(j).first()==Some(n)).map(|j|now().saturating_sub(j.queued)/1000).max().unwrap_or(0),
                             "enabled":m.enabled, "running":running.len(), "waiting":waiting,
                             "threads":running.iter().map(|j|j.threads).sum::<u32>(),

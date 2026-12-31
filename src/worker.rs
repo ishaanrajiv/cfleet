@@ -312,6 +312,7 @@ pub fn execute(
     let began = Instant::now();
     let limit = req.policy.limit.map(Duration::from_secs);
     let leader = child.id() as i32;
+    let mark = permit.and_then(|_| vitals::Mark::new(base, &req.key, leader));
     let mut suspended = Instant::now();
     let mut sample = Instant::now();
     let mut paused = None::<Instant>;
@@ -375,6 +376,9 @@ pub fn execute(
         if let Decision::Wait(reason) = state {
             if paused.is_none() {
                 eprintln!("cfleet: paused for {reason}");
+                if let Some(m) = &mark {
+                    m.paused(Some(reason))
+                }
                 process::signal_all(leader, &[libc::SIGSTOP]);
                 paused = Some(Instant::now());
                 suspended = Instant::now();
@@ -385,6 +389,9 @@ pub fn execute(
             }
         } else if let Some(t) = paused.take() {
             paused_ms += t.elapsed().as_millis() as u64;
+            if let Some(m) = &mark {
+                m.paused(None)
+            }
             process::signal_all(leader, &[libc::SIGCONT]);
         }
         thread::sleep(Duration::from_millis(80));

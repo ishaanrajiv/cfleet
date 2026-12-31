@@ -30,14 +30,14 @@ pub struct Check {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix: Option<String>,
 }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Problem {
     pub check: &'static str,
     pub detail: String,
     pub fix: String,
 }
 impl Problem {
-    fn new(check: &'static str, detail: impl Into<String>, fix: impl Into<String>) -> Self {
+    pub fn new(check: &'static str, detail: impl Into<String>, fix: impl Into<String>) -> Self {
         Self {
             check,
             detail: detail.into(),
@@ -426,13 +426,16 @@ pub fn doctor(
     }
     Ok((failed > 0) as i32)
 }
-/// Why a machine that didn't answer didn't, in one line.
+/// Why a machine that didn't answer didn't. None if it does now.
+pub fn diagnose(home: &Path, host: &str, os: &str) -> Option<Problem> {
+    match reach(host) {
+        Err(p) => Some(p),
+        Ok(_) => start(home, host, os).err(),
+    }
+}
+/// The same in one line.
 pub fn why_offline(home: &Path, host: &str, os: &str) -> Option<String> {
-    let p = match reach(host) {
-        Err(p) => p,
-        Ok(_) => start(home, host, os).err()?,
-    };
-    Some(format!("{}. {}", p.detail, p.fix))
+    diagnose(home, host, os).map(|p| format!("{}. {}", p.detail, p.fix))
 }
 
 fn name_for(host: &str) -> Option<String> {

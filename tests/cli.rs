@@ -62,6 +62,7 @@ case "$*" in
       } | sh -c "$*" || :
       exit 255
     fi;;
+  *__vitals*) echo $$ > "$LAB/session";;
   *--sender*) test ! -f "$LAB/block-fetch" || exit 255;;
 esac
 exec sh -c "$*"
@@ -2804,4 +2805,468 @@ fn a_job_is_clamped_while_the_owner_is_active() {
         s.trim().parse::<i32>().unwrap()
     };
     assert!(out(",qos='background'") < out(""));
+}
+
+// Every field has to be described, and every described field has to be there.
+fn matches_schema(all: &Value, schema: &Value, v: &Value, at: &str) {
+    let schema = match schema["$ref"].as_str() {
+        Some(r) => all.pointer(&r[1..]).unwrap(),
+        None => schema,
+    };
+    let kind = match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) if n.is_u64() || n.is_i64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    };
+    let fits = |t: &Value| t == kind || t == "number" && kind == "integer";
+    let types = &schema["type"];
+    assert!(
+        fits(types) || types.as_array().is_some_and(|l| l.iter().any(fits)),
+        "{at}: {v} isn't {types}"
+    );
+    if let Some(list) = schema["enum"].as_array() {
+        assert!(list.contains(v), "{at}: {v} isn't in {list:?}")
+    }
+    if schema["format"] == "date-time" && !v.is_null() {
+        let s = v.as_str().unwrap();
+        assert!(s.len() == 20 && s.ends_with('Z'), "{at}: {s}")
+    }
+    for (i, item) in v.as_array().into_iter().flatten().enumerate() {
+        matches_schema(all, &schema["items"], item, &format!("{at}[{i}]"))
+    }
+    if let Some(fields) = v.as_object() {
+        if let Some(each) = schema.get("additionalProperties") {
+            for (k, item) in fields {
+                matches_schema(all, each, item, &format!("{at}.{k}"))
+            }
+            return;
+        }
+        let known = schema["properties"].as_object().unwrap();
+        for (k, item) in fields {
+            let s = known
+                .get(k)
+                .unwrap_or_else(|| panic!("{at}.{k} isn't described"));
+            matches_schema(all, s, item, &format!("{at}.{k}"))
+        }
+        for k in schema["required"].as_array().unwrap() {
+            assert!(fields.contains_key(k.as_str().unwrap()), "{at}: no {k}")
+        }
+    }
+}
+impl Lab {
+    /// A document of the API, checked against its description.
+    fn api(&self, path: &str) -> Value {
+        let doc: Value = serde_json::from_str(&self.ok(&["api", path])).unwrap();
+        described(&doc, path);
+        doc
+    }
+}
+fn described(doc: &Value, path: &str) {
+    let all: Value = serde_json::from_str(include_str!("../src/openapi.json")).unwrap();
+    let path = path.split('?').next().unwrap();
+    let path = if path.starts_with("machines/") {
+        "machines/{name}"
+    } else {
+        path
+    };
+    let op = &all["paths"][format!("/api/v1/{path}")]["get"];
+    let schema = &op["responses"]["200"]["content"]["application/json"]["schema"];
+    assert!(schema.is_object(), "{path} isn't described");
+    matches_schema(&all, schema, doc, path);
+}
+struct Server {
+    process: Running,
+    address: String,
+    info: Value,
+}
+impl Server {
+    fn new(l: &Lab, more: &[&str]) -> Self {
+        let mut args = vec!["serve", "--json", "--every", "2"];
+        if !more.contains(&"--listen") {
+            args.extend(["--listen", "127.0.0.1:0"]);
+        }
+        args.extend(more);
+        let mut process = l.start(&args);
+        let mut line = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(process.0.stdout.as_mut().unwrap()),
+            &mut line,
+        )
+        .unwrap();
+        let info: Value = serde_json::from_str(&line).unwrap();
+        let url = info["url"].as_str().unwrap();
+        let url = url.replace("0.0.0.0", "127.0.0.1");
+        let address = url
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
+        Self {
+            address: address.into(),
+            process,
+            info,
+        }
+    }
+    fn open(&self, request: &str) -> std::net::TcpStream {
+        use std::io::Write;
+        let mut s = std::net::TcpStream::connect(&self.address).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(12))).unwrap();
+        s.write_all(request.as_bytes()).unwrap();
+        s
+    }
+    fn raw(&self, request: &str) -> (u16, String, String) {
+        use std::io::Read;
+        let mut text = String::new();
+        self.open(request).read_to_string(&mut text).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        (head[9..12].parse().unwrap(), head.into(), body.into())
+    }
+    fn ask(&self, path: &str, headers: &str) -> (u16, String, String) {
+        self.raw(&format!("GET {path} HTTP/1.1\r\n{headers}\r\n"))
+    }
+    fn get(&self, path: &str) -> Value {
+        let (code, _, body) = self.ask(&format!("/api/v1/{path}"), "Host: localhost\r\n");
+        assert_eq!(code, 200, "{path}: {body}");
+        let doc = serde_json::from_str(&body).unwrap();
+        described(&doc, path);
+        doc
+    }
+}
+#[test]
+fn api_describes_machines_and_jobs() {
+    let l = Lab::new();
+    l.worker();
+    let machines = l.api("machines");
+    let [helper, local] = &machines["machines"].as_array().unwrap()[..] else {
+        panic!("{machines}")
+    };
+    for m in [helper, local] {
+        assert_eq!(m["connection"]["state"], "connected", "{m}");
+        assert_eq!(m["system"]["os"], std::env::consts::OS);
+        assert!(m["cpu"]["cores"].as_u64() > Some(0));
+        assert!(m["cpu"]["used_percent"].is_number());
+        assert!(m["disk"]["available_bytes"].as_u64() > Some(0));
+        assert!(m["memory"]["total_bytes"].as_u64() > Some(0));
+    }
+    assert_eq!(local["connection"]["type"], "local");
+    assert_eq!(helper["connection"]["type"], "ssh");
+    assert!(helper["connection"]["latency_ms"].is_number());
+    assert_eq!(helper["tools"], serde_json::json!(["render"]));
+
+    // One runs and uses something, and one waits for it.
+    let busy = "touch \"$LAB/busy\"; while :; do :; done";
+    let run = l.start(&["here", "-t", "4", "--", "sh", "-c", busy]);
+    l.until(|| l.dir.join("busy").exists());
+    let wait = l.start(&["here", "-t", "4", "-w", "second", "--", "true"]);
+    l.until(|| l.json(&["status"])["jobs"].as_array().unwrap().len() == 2);
+    let jobs = l.api("jobs");
+    let [first, second] = &jobs["jobs"].as_array().unwrap()[..] else {
+        panic!("{jobs}")
+    };
+    assert_eq!(
+        (&first["state"], &first["machine"]),
+        (&"running".into(), &"local".into())
+    );
+    assert!(first["used_cores"].as_f64() > Some(0.), "{first}");
+    assert!(first["memory_bytes"].as_u64() > Some(0));
+    assert!(
+        !jobs.to_string().contains("while"),
+        "a command leaked: {jobs}"
+    );
+    assert_eq!(
+        (&second["state"], &second["label"]),
+        (&"waiting".into(), &"second".into())
+    );
+    assert_eq!(second["waiting_for"][0]["code"], "full", "{second}");
+    assert_eq!(
+        l.api("jobs?state=waiting")["jobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        l.api("jobs?machine=helper")["jobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    let status = l.api("status");
+    assert_eq!(status["summary"]["running"], 1);
+    assert_eq!(status["machines"][1]["state"], "full");
+    drop(run);
+    assert_eq!(wait.code(), 0);
+    assert_eq!(l.api("history")["runs"][0]["outcome"], "passed");
+    assert_eq!(
+        l.api("history?limit=1")["runs"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(l.api("history?project=other")["total"], 0);
+    let usage = l.api("usage");
+    assert_eq!(usage["by_hour"][0]["machine"], "local");
+    // The older command says the system, too.
+    assert_eq!(
+        l.json(&["status"])["machines"][0]["os"],
+        std::env::consts::OS
+    );
+    assert!(l.ok(&["status"]).contains(std::env::consts::OS));
+}
+#[test]
+fn api_says_why_a_machine_takes_nothing() {
+    let l = Lab::new();
+    l.worker();
+    fs::write(l.dir.join("offline"), "").unwrap();
+    l.ok(&["mine", "local", "--in", "10m"]);
+    l.ok(&["avoid", "local", "--why", "release"]);
+    let s = l.api("status");
+    let helper = &s["machines"][0];
+    assert_eq!(helper["state"], "offline");
+    assert_eq!(helper["connection"]["problem"]["code"], "ssh");
+    assert!(helper["connection"]["problem"]["fix"].is_string());
+    assert!(helper["cpu"]["used_cores"].is_null());
+    assert_eq!(helper["system"]["os"], std::env::consts::OS);
+    let local = &s["machines"][1];
+    assert_eq!(local["blocked"]["code"], "reserved");
+    assert!(local["queue"]["reserved"]["stops_jobs_at"].is_string());
+    assert_eq!(s["avoiding"][0]["why"], "release");
+    for (path, code) in [
+        ("machines/none", "not_found"),
+        ("nothing", "not_found"),
+        ("history?hours=-1", "bad_parameter"),
+        ("history?project=%zz", "bad_parameter"),
+        ("status?x=1", "bad_parameter"),
+        ("jobs?state=odd", "bad_parameter"),
+        ("samples", "needs_server"),
+        ("events", "needs_server"),
+    ] {
+        let o = l.cmd(&["api", path]).output().unwrap();
+        assert_eq!(o.status.code(), Some(1), "{path}");
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(v["error"]["code"], code, "{path}");
+    }
+    let index: Value = serde_json::from_str(&l.ok(&["api"])).unwrap();
+    let all: Value = serde_json::from_str(&l.ok(&["api", "openapi.json"])).unwrap();
+    for e in index["endpoints"].as_array().unwrap() {
+        let path = e["path"].as_str().unwrap();
+        assert!(
+            path.ends_with("openapi.json") || all["paths"][path].is_object(),
+            "{path}"
+        );
+        let described = all["paths"][path]["get"]["parameters"].as_array();
+        let query = described
+            .into_iter()
+            .flatten()
+            .filter(|p| p["in"] == "query");
+        assert_eq!(
+            query.count(),
+            e["parameters"].as_array().unwrap().len(),
+            "{path}"
+        );
+    }
+}
+#[test]
+fn the_server_gives_the_same_and_only_reads() {
+    let l = Lab::new();
+    l.worker();
+    let s = Server::new(&l, &[]);
+    // Nobody has asked yet, so no machine was contacted.
+    thread::sleep(Duration::from_millis(500));
+    assert!(!l.dir.join("transport").exists());
+    // The first request waits for a machine, but not for one that takes long.
+    l.until(|| s.get("status")["summary"]["connected"] == 2);
+    for path in [
+        "machines",
+        "machines/helper",
+        "jobs",
+        "history",
+        "usage",
+        "samples",
+    ] {
+        s.get(path);
+    }
+    // Many readers cost the machine one session.
+    let sessions = || {
+        let log = fs::read_to_string(l.dir.join("transport")).unwrap();
+        log.lines().filter(|l| l.contains("__vitals")).count()
+    };
+    l.until(|| {
+        s.get("samples")["machines"]["helper"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 2
+    });
+    assert_eq!(sessions(), 1);
+    let (code, head, body) = s.ask("/metrics", "Host: localhost\r\n");
+    assert_eq!(code, 200);
+    assert!(head.contains("text/plain"));
+    assert!(
+        body.contains("cfleet_machine_connected{machine=\"helper\"} 1\n"),
+        "{body}"
+    );
+    assert!(!body.contains("null") && body.contains("# TYPE cfleet_cpu_used_cores gauge\n"));
+
+    let code = |r: &str| s.raw(r).0;
+    assert_eq!(
+        code("POST /api/v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        405
+    );
+    assert_eq!(
+        code("GET /api/v1/status HTTP/1.1\r\nHost: evil.example\r\n\r\n"),
+        403
+    );
+    assert_eq!(code("GET /api/v1/status HTTP/1.1\r\n\r\n"), 403);
+    assert_eq!(
+        code("GET /healthz HTTP/1.1\r\nHost: evil.example\r\n\r\n"),
+        200
+    );
+    assert_eq!(
+        code("GET /machines.toml HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        404
+    );
+    assert_eq!(
+        code("GET /api/v1/../../machines.toml HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        404
+    );
+    assert_eq!(
+        code("GET /api/v1/samples?machine=x HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        404
+    );
+    assert_eq!(code("nonsense\r\n\r\n"), 400);
+    assert_eq!(
+        code("GET /api/v1/status HTTP/1.1\r\nHost: localhost\r\nHost: a\r\n\r\n"),
+        400
+    );
+    let (n, head, body) =
+        s.raw("HEAD /api/v1 HTTP/1.1\r\nHost: localhost\r\nOrigin: https://a.example\r\n\r\n");
+    assert_eq!((n, body.as_str()), (200, ""));
+    assert!(!head.contains("Access-Control"));
+
+    // A list that doesn't load changes nothing, and says so.
+    let list = l.dir.join("state/machines.toml");
+    let good = fs::read_to_string(&list).unwrap();
+    fs::write(&list, "local = ").unwrap();
+    l.until(|| s.get("status")["warnings"].as_array().unwrap().len() == 1);
+    assert_eq!(s.get("status")["summary"]["machines"], 2);
+    fs::write(&list, good.replace("order=-1", "enabled=false")).unwrap();
+    l.until(|| s.get("machines/helper")["state"] == "disabled");
+
+    unsafe { libc::kill(s.process.0.id() as i32, libc::SIGTERM) };
+    assert_eq!(s.process.code(), 0);
+}
+#[test]
+fn a_token_guards_what_others_can_reach() {
+    let l = Lab::new();
+    let s = Server::new(
+        &l,
+        &[
+            "--listen",
+            "0.0.0.0:0",
+            "--allow-origin",
+            "https://dash.example",
+        ],
+    );
+    let file = PathBuf::from(s.info["token_file"].as_str().unwrap());
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    let token = fs::read_to_string(&file).unwrap();
+    let token = token.trim();
+    assert_eq!(token.len(), 64);
+    let ask = |h: &str| s.ask("/api/v1", h);
+    assert_eq!(ask("Host: localhost\r\n").0, 401);
+    assert_eq!(
+        ask("Host: localhost\r\nAuthorization: Bearer wrong\r\n").0,
+        401
+    );
+    assert_eq!(s.ask("/metrics", "Host: localhost\r\n").0, 401);
+    assert_eq!(s.ask("/api/v1/events", "Host: localhost\r\n").0, 401);
+    // Whoever has it may use any name.
+    let good = format!("Host: box.example\r\nAuthorization: Bearer {token}\r\n");
+    assert_eq!(ask(&good).0, 200);
+    let from = |o: &str| ask(&format!("{good}Origin: {o}\r\n")).1;
+    assert!(
+        from("https://dash.example")
+            .contains("Access-Control-Allow-Origin: https://dash.example\r\n")
+    );
+    assert!(!from("https://other.example").contains("Access-Control-Allow"));
+    let (code, head, _) =
+        s.raw("OPTIONS /api/v1 HTTP/1.1\r\nHost: a\r\nOrigin: https://dash.example\r\n\r\n");
+    assert_eq!(code, 204);
+    assert!(head.contains("Allow-Headers: Authorization"));
+    // The next start uses the same one.
+    let again = Server::new(&l, &["--token-file", file.to_str().unwrap()]);
+    assert_eq!(again.ask("/api/v1", &good).0, 200);
+    let short = l.dir.join("short");
+    fs::write(&short, "secret").unwrap();
+    assert!(
+        !l.cmd(&["serve", "--token-file", short.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+#[test]
+fn events_tell_what_changes() {
+    use std::io::BufRead;
+    let l = Lab::new();
+    let s = Server::new(&l, &[]);
+    let stream = s.open("GET /api/v1/events HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let mut lines = std::io::BufReader::new(stream).lines().map(|l| l.unwrap());
+    let mut next = |want: &str| -> Value {
+        loop {
+            let line = lines.next().unwrap();
+            if let Some(kind) = line.strip_prefix("event: ") {
+                let data = lines.next().unwrap();
+                if kind == want {
+                    return serde_json::from_str(data.strip_prefix("data: ").unwrap()).unwrap();
+                }
+            }
+        }
+    };
+    let status = next("status");
+    described(&status, "status");
+    assert_eq!(status["jobs"].as_array().unwrap().len(), 0);
+    let job = l.start(&["here", "-w", "seen", "--", "sleep", "2.5"]);
+    let running = loop {
+        let s = next("status");
+        if s["jobs"][0]["state"] == "running" {
+            break s;
+        }
+    };
+    assert_eq!(running["jobs"][0]["label"], "seen");
+    assert_eq!(job.code(), 0);
+    let ended = next("job_ended");
+    assert_eq!(
+        (&ended["label"], &ended["outcome"]),
+        (&"seen".into(), &"passed".into())
+    );
+    let all: Value = serde_json::from_str(include_str!("../src/openapi.json")).unwrap();
+    matches_schema(
+        &all,
+        &all["components"]["schemas"]["Run"],
+        &ended,
+        "job_ended",
+    );
+}
+#[test]
+fn a_machine_that_leaves_is_noticed_and_comes_back() {
+    let l = Lab::new();
+    l.worker();
+    let s = Server::new(&l, &[]);
+    l.until(|| s.get("machines/helper")["connection"]["state"] == "connected");
+    fs::write(l.dir.join("offline"), "").unwrap();
+    // The open session outlives the stand-in's outage, so end it as well.
+    let session = fs::read_to_string(l.dir.join("session")).unwrap();
+    unsafe { libc::kill(session.trim().parse().unwrap(), libc::SIGKILL) };
+    l.until(|| s.get("machines/helper")["state"] == "offline");
+    let m = s.get("machines/helper");
+    assert!(m["cpu"]["used_cores"].is_null() && m["cpu"]["cores"].is_number());
+    assert!(m["connection"]["last_seen_at"].is_string());
+    assert!(m["connection"]["next_check_at"].as_str() > m["connection"]["checked_at"].as_str());
 }

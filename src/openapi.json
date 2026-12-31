@@ -1,0 +1,760 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "cfleet",
+    "version": "1",
+    "license": {"name": "MIT", "identifier": "MIT"},
+    "description": "Read-only state of a compute fleet. Times are UTC. null means unknown, never zero. New fields may appear at any time; a change that breaks readers gets a new path."
+  },
+  "servers": [{"url": "http://127.0.0.1:7373"}],
+  "security": [{}, {"token": []}],
+  "paths": {
+    "/api/v1/status": {
+      "get": {
+        "summary": "Everything about now. Start here",
+        "responses": {
+          "200": {"description": "OK", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Status"}}}},
+          "default": {"description": "What went wrong", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/v1/machines": {
+      "get": {
+        "summary": "Every machine",
+        "responses": {
+          "200": {"description": "OK", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Machines"}}}},
+          "default": {"description": "What went wrong", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/v1/machines/{name}": {
+      "get": {
+        "summary": "One machine",
+        "responses": {
+          "200": {"description": "OK", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Machine"}}}},
+          "default": {"description": "What went wrong", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        },
+        "parameters": [{"name": "name", "in": "path", "required": true, "schema": {"type": "string"}}]
+      }
+    },
+    "/api/v1/jobs": {
+      "get": {
+        "summary": "What runs and waits",
+        "responses": {
+          "200": {"description": "OK", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Jobs"}}}},
+          "default": {"description": "What went wrong", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        },
+        "parameters": [
+          {"name": "machine", "in": "query", "schema": {"type": "string", "description": "Only this one"}},
+          {"name": "project", "in": "query", "schema": {"type": "string", "description": "Only this one"}},
+          {"name": "state", "in": "query", "schema": {"type": "string", "enum": ["waiting", "running", "paused"]}}
+        ]
+      }
+    },
+    "/api/v1/history": {
+      "get": {
+        "summary": "Runs that ended",
+        "responses": {
+          "200": {"description": "OK", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/History"}}}},
+          "default": {"description": "What went wrong", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        },
+        "parameters": [
+          {"name": "hours", "in": "query", "schema": {"type": "number", "default": 24, "description": "How far back"}},
+          {"name": "machine", "in": "query", "schema": {"type": "string", "description": "Only this one"}},
+          {"name": "project", "in": "query", "schema": {"type": "string", "description": "Only this one"}},
+          {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 100, "maximum": 1000}}
+        ]
+      }
+    },
+    "/api/v1/usage": {
+      "get": {
+        "summary": "Totals for charts",
+        "responses": {
+          "200": {"description": "OK", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Usage"}}}},
+          "default": {"description": "What went wrong", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        },
+        "parameters": [
+          {"name": "hours", "in": "query", "schema": {"type": "number", "default": 24, "description": "How far back"}},
+          {"name": "machine", "in": "query", "schema": {"type": "string", "description": "Only this one"}},
+          {"name": "project", "in": "query", "schema": {"type": "string", "description": "Only this one"}}
+        ]
+      }
+    },
+    "/api/v1/samples": {
+      "get": {
+        "summary": "Recent readings for charts, up to a day. Only what was read while somebody looked, unless cfleet serve has --always",
+        "responses": {
+          "200": {"description": "OK", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Samples"}}}},
+          "default": {"description": "What went wrong", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        },
+        "parameters": [
+          {
+            "name": "minutes",
+            "in": "query",
+            "schema": {"type": "number", "default": 60, "maximum": 1440, "description": "How far back"}
+          },
+          {"name": "machine", "in": "query", "schema": {"type": "string", "description": "Only this one"}}
+        ]
+      }
+    },
+    "/api/v1/events": {
+      "get": {
+        "summary": "Server-sent events. `status` carries a Status: at once, then when something changes, once a second at most. `job_ended` carries a Run. A comment every 15 seconds keeps it open",
+        "responses": {
+          "200": {"description": "OK", "content": {"text/event-stream": {"schema": {"type": "string"}}}},
+          "default": {"description": "What went wrong", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/metrics": {
+      "get": {
+        "summary": "The current readings in Prometheus' text format",
+        "responses": {
+          "200": {"description": "OK", "content": {"text/plain": {"schema": {"type": "string"}}}},
+          "default": {"description": "What went wrong", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/healthz": {"get": {"summary": "Whether the server runs. Needs no token", "security": [], "responses": {"200": {"description": "OK"}}}}
+  },
+  "components": {
+    "securitySchemes": {"token": {"type": "http", "scheme": "bearer", "description": "Needed if cfleet serve has a token file"}},
+    "schemas": {
+      "Status": {
+        "type": "object",
+        "description": "Everything about now",
+        "required": ["at", "coordinator", "cfleet_version", "summary", "machines", "jobs", "avoiding", "warnings"],
+        "properties": {
+          "at": {"type": "string", "format": "date-time"},
+          "coordinator": {"type": "string", "description": "The machine that answers"},
+          "cfleet_version": {"type": "string"},
+          "summary": {
+            "type": "object",
+            "required": ["machines", "connected", "running", "waiting"],
+            "properties": {
+              "machines": {"type": "integer"},
+              "connected": {"type": "integer"},
+              "running": {"type": "integer", "description": "Jobs, also paused ones"},
+              "waiting": {"type": "integer"}
+            }
+          },
+          "machines": {"type": "array", "items": {"$ref": "#/components/schemas/Machine"}},
+          "jobs": {"type": "array", "description": "In the order they were submitted", "items": {"$ref": "#/components/schemas/Job"}},
+          "avoiding": {
+            "type": "array",
+            "description": "Machines that projects keep off for a while, by cfleet avoid",
+            "items": {
+              "type": "object",
+              "required": ["project", "machine", "until", "why"],
+              "properties": {
+                "project": {"type": "string"},
+                "machine": {"type": "string"},
+                "until": {"type": "string", "format": "date-time"},
+                "why": {"type": ["string", "null"]}
+              }
+            }
+          },
+          "warnings": {"type": "array", "description": "For the person who runs cfleet", "items": {"type": "string"}}
+        }
+      },
+      "Machine": {
+        "type": "object",
+        "description": "One machine. While it is offline, readings are null and only what it is made of stays.",
+        "required": [
+          "name",
+          "state",
+          "blocked",
+          "connection",
+          "queue",
+          "system",
+          "cpu",
+          "memory",
+          "disk",
+          "network",
+          "power",
+          "thermal",
+          "gpus",
+          "owner",
+          "tools",
+          "sampled_at",
+          "window_seconds"
+        ],
+        "properties": {
+          "name": {"type": "string", "description": "Its name in machines.toml"},
+          "state": {
+            "type": "string",
+            "description": "In one word. unknown: not asked yet. held: its own limits keep new jobs off. full: no room for another ordinary job",
+            "enum": ["idle", "running", "full", "held", "reserved", "offline", "disabled", "unknown"]
+          },
+          "blocked": {
+            "type": ["object", "null"],
+            "description": "Why it takes no ordinary jobs now. null if it does",
+            "required": ["code", "detail"],
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": ["disabled", "reserved", "offline", "on_battery", "heat", "low_memory", "low_disk", "owner_active", "in_use"]
+              },
+              "detail": {"type": "string", "description": "For people"}
+            }
+          },
+          "connection": {
+            "type": "object",
+            "description": "How it is reached",
+            "required": ["state", "type", "route", "latency_ms", "last_seen_at", "checked_at", "next_check_at", "problem"],
+            "properties": {
+              "state": {"type": "string", "description": "unknown: not asked yet", "enum": ["connected", "offline", "disabled", "unknown"]},
+              "type": {"type": "string", "description": "local: the coordinator itself", "enum": ["local", "ssh"]},
+              "route": {
+                "type": ["string", "null"],
+                "description": "vpn: the connection arrives there through a tunnel, such as Tailscale or WireGuard",
+                "enum": ["direct", "vpn", null]
+              },
+              "latency_ms": {"type": ["number", "null"], "description": "Round trip over the open connection"},
+              "last_seen_at": {"type": ["string", "null"], "description": "When it last gave readings", "format": "date-time"},
+              "checked_at": {
+                "type": ["string", "null"],
+                "description": "When it was last asked, with or without success",
+                "format": "date-time"
+              },
+              "next_check_at": {
+                "type": ["string", "null"],
+                "description": "When cfleet serve asks again, if somebody still looks. null from cfleet api",
+                "format": "date-time"
+              },
+              "problem": {
+                "type": ["object", "null"],
+                "description": "Why it doesn't answer",
+                "required": ["code", "detail", "fix"],
+                "properties": {
+                  "code": {"type": "string", "description": "ssh, platform, rsync, sha256, shell or worker"},
+                  "detail": {"type": "string", "description": "What is wrong"},
+                  "fix": {"type": "string", "description": "What to do about it"}
+                }
+              }
+            }
+          },
+          "queue": {
+            "type": "object",
+            "description": "Its share of the queue",
+            "required": [
+              "running",
+              "waiting",
+              "longest_wait_seconds",
+              "threads",
+              "threads_used",
+              "slots",
+              "gpu_slots",
+              "gpu_slots_used",
+              "preferred",
+              "reserved"
+            ],
+            "properties": {
+              "running": {"type": "integer", "description": "Jobs on it, also paused ones"},
+              "waiting": {"type": "integer", "description": "Waiting jobs that would go here first"},
+              "longest_wait_seconds": {"type": ["integer", "null"], "description": "Of these"},
+              "threads": {"type": "integer", "description": "Threads that all jobs together may use"},
+              "threads_used": {"type": "integer", "description": "Threads given to jobs"},
+              "slots": {"type": "integer", "description": "Ordinary jobs at once. Measured limits can admit more"},
+              "gpu_slots": {"type": "integer", "description": "Jobs with graphics at once"},
+              "gpu_slots_used": {"type": "integer", "description": "Of these, taken"},
+              "preferred": {"type": "boolean", "description": "Its owner sent jobs here first, with cfleet free"},
+              "reserved": {
+                "type": ["object", "null"],
+                "description": "Its owner has it, by cfleet mine",
+                "required": ["until", "stops_jobs_at"],
+                "properties": {
+                  "until": {"type": "string", "description": "When it is back", "format": "date-time"},
+                  "stops_jobs_at": {
+                    "type": ["string", "null"],
+                    "description": "When jobs still on it are stopped. null: they may finish",
+                    "format": "date-time"
+                  }
+                }
+              }
+            }
+          },
+          "system": {
+            "type": "object",
+            "description": "What runs on it",
+            "required": ["os", "os_name", "os_version", "architecture", "booted_at", "cfleet_version"],
+            "properties": {
+              "os": {"type": "string", "description": "From machines.toml", "enum": ["linux", "macos"]},
+              "os_name": {"type": ["string", "null"], "description": "Such as Ubuntu or macOS"},
+              "os_version": {"type": ["string", "null"]},
+              "architecture": {"type": ["string", "null"], "enum": ["x86_64", "aarch64", null]},
+              "booted_at": {"type": ["string", "null"], "format": "date-time"},
+              "cfleet_version": {"type": ["string", "null"], "description": "Of the build that answered"}
+            }
+          },
+          "cpu": {
+            "type": "object",
+            "required": [
+              "model",
+              "cores",
+              "performance_cores",
+              "efficiency_cores",
+              "used_cores",
+              "used_percent",
+              "load_1m",
+              "load_5m",
+              "load_15m"
+            ],
+            "properties": {
+              "model": {"type": ["string", "null"]},
+              "cores": {"type": ["integer", "null"], "description": "Logical cores"},
+              "performance_cores": {"type": ["integer", "null"], "description": "Apple silicon only"},
+              "efficiency_cores": {"type": ["integer", "null"], "description": "Apple silicon only"},
+              "used_cores": {"type": ["number", "null"], "description": "Cores in use by everything on it, on average since the last reading"},
+              "used_percent": {"type": ["number", "null"], "description": "The same, of all cores"},
+              "load_1m": {"type": ["number", "null"], "description": "Load average"},
+              "load_5m": {"type": ["number", "null"], "description": "Load average"},
+              "load_15m": {"type": ["number", "null"], "description": "Load average"}
+            }
+          },
+          "memory": {
+            "type": "object",
+            "required": ["total_bytes", "used_bytes", "available_bytes", "used_percent", "swap_total_bytes", "swap_used_bytes"],
+            "properties": {
+              "total_bytes": {"type": ["integer", "null"]},
+              "used_bytes": {"type": ["integer", "null"], "description": "Total less available"},
+              "available_bytes": {"type": ["integer", "null"], "description": "What programs could still get, by the system's own measure"},
+              "used_percent": {"type": ["number", "null"]},
+              "swap_total_bytes": {"type": ["integer", "null"]},
+              "swap_used_bytes": {"type": ["integer", "null"]}
+            }
+          },
+          "disk": {
+            "type": "object",
+            "description": "Space of the volume with cfleet's files. Traffic of all drives",
+            "required": ["total_bytes", "used_bytes", "available_bytes", "used_percent", "read_bytes_per_second", "written_bytes_per_second"],
+            "properties": {
+              "total_bytes": {"type": ["integer", "null"]},
+              "used_bytes": {"type": ["integer", "null"], "description": "Total less available"},
+              "available_bytes": {"type": ["integer", "null"]},
+              "used_percent": {"type": ["number", "null"]},
+              "read_bytes_per_second": {"type": ["number", "null"]},
+              "written_bytes_per_second": {"type": ["number", "null"]}
+            }
+          },
+          "network": {
+            "type": "object",
+            "description": "The interface that leads to the internet",
+            "required": ["interface", "medium", "link_mbps", "received_bytes_per_second", "sent_bytes_per_second"],
+            "properties": {
+              "interface": {"type": ["string", "null"], "description": "Such as en0"},
+              "medium": {"type": ["string", "null"], "enum": ["wifi", "ethernet", "other", null]},
+              "link_mbps": {"type": ["integer", "null"], "description": "Linux only, and not for Wi-Fi"},
+              "received_bytes_per_second": {"type": ["number", "null"]},
+              "sent_bytes_per_second": {"type": ["number", "null"]}
+            }
+          },
+          "power": {
+            "type": "object",
+            "required": ["source", "battery_percent", "charging", "battery_seconds_left", "lid_closed"],
+            "properties": {
+              "source": {"type": ["string", "null"], "enum": ["mains", "battery", null]},
+              "battery_percent": {"type": ["integer", "null"], "description": "null without a battery"},
+              "charging": {"type": ["boolean", "null"]},
+              "battery_seconds_left": {"type": ["integer", "null"], "description": "The system's estimate, on battery"},
+              "lid_closed": {"type": ["boolean", "null"], "description": "null without a lid"}
+            }
+          },
+          "thermal": {
+            "type": "object",
+            "required": ["cpu_celsius", "pressure"],
+            "properties": {
+              "cpu_celsius": {"type": ["number", "null"], "description": "Linux only"},
+              "pressure": {
+                "type": ["string", "null"],
+                "description": "macOS only",
+                "enum": ["nominal", "moderate", "heavy", "trapping", "sleeping", null]
+              }
+            }
+          },
+          "gpus": {
+            "type": ["array", "null"],
+            "description": "NVIDIA and AMD on Linux, Apple's on a Mac. Empty if it has none that reports",
+            "items": {
+              "type": "object",
+              "required": ["name", "cores", "used_percent", "memory_total_bytes", "memory_used_bytes", "celsius", "watts", "driver_restarts"],
+              "properties": {
+                "name": {"type": ["string", "null"]},
+                "cores": {"type": ["integer", "null"], "description": "Apple only"},
+                "used_percent": {"type": ["number", "null"]},
+                "memory_total_bytes": {"type": ["integer", "null"], "description": "null if it shares the machine's memory"},
+                "memory_used_bytes": {"type": ["integer", "null"]},
+                "celsius": {"type": ["number", "null"]},
+                "watts": {"type": ["number", "null"]},
+                "driver_restarts": {
+                  "type": ["integer", "null"],
+                  "description": "Apple only. Since it started. A change means that the graphics hung"
+                }
+              }
+            }
+          },
+          "owner": {
+            "type": "object",
+            "description": "Whether somebody uses it, by keyboard and mouse. macOS only",
+            "required": ["present", "idle_seconds"],
+            "properties": {"present": {"type": ["boolean", "null"]}, "idle_seconds": {"type": ["integer", "null"]}}
+          },
+          "tools": {"type": "array", "description": "From has in machines.toml", "items": {"type": "string"}},
+          "sampled_at": {"type": ["string", "null"], "description": "When these readings were taken", "format": "date-time"},
+          "window_seconds": {"type": ["number", "null"], "description": "The time that rates and used_cores are averages of"}
+        }
+      },
+      "Job": {
+        "type": "object",
+        "description": "A job that runs or waits",
+        "required": [
+          "id",
+          "state",
+          "project",
+          "lane",
+          "label",
+          "submitted_by",
+          "machine",
+          "machines",
+          "threads",
+          "threads_wanted",
+          "needs",
+          "exclusive",
+          "priority",
+          "attempt",
+          "pinned_because",
+          "queued_at",
+          "started_at",
+          "waited_seconds",
+          "running_seconds",
+          "usual_seconds",
+          "expected_start_at",
+          "expected_end_at",
+          "paused_for",
+          "used_cores",
+          "memory_bytes",
+          "processes",
+          "waiting_for"
+        ],
+        "properties": {
+          "id": {"type": "string", "description": "Stays the same when it starts again elsewhere"},
+          "state": {"type": "string", "enum": ["waiting", "running", "paused"]},
+          "project": {"type": "string"},
+          "lane": {"type": "string", "description": "The caller's name for its copy of the project"},
+          "label": {"type": "string", "description": "Never the command itself"},
+          "submitted_by": {"type": ["string", "null"], "description": "Who called, if cfleet was told"},
+          "machine": {"type": ["string", "null"], "description": "null while it waits"},
+          "machines": {"type": "array", "description": "Those that may take it, the preferred one first", "items": {"type": "string"}},
+          "threads": {"type": ["integer", "null"], "description": "Threads it got"},
+          "threads_wanted": {"type": "integer", "description": "The most it can use"},
+          "needs": {"type": "string", "enum": ["cpu", "graphics", "cuda"]},
+          "exclusive": {"type": "boolean", "description": "It has or wants the machine for itself"},
+          "priority": {"type": "boolean", "description": "Goes ahead of others"},
+          "attempt": {"type": "integer", "description": "How often it was started"},
+          "pinned_because": {"type": ["string", "null"], "description": "The reason given for one machine"},
+          "queued_at": {"type": "string", "format": "date-time"},
+          "started_at": {"type": ["string", "null"], "format": "date-time"},
+          "waited_seconds": {"type": "number"},
+          "running_seconds": {"type": ["number", "null"]},
+          "usual_seconds": {"type": ["number", "null"], "description": "The median of such jobs there"},
+          "expected_start_at": {"type": ["string", "null"], "description": "An estimate", "format": "date-time"},
+          "expected_end_at": {
+            "type": ["string", "null"],
+            "description": "An estimate. null if unknown, or if it takes longer than usual",
+            "format": "date-time"
+          },
+          "paused_for": {"type": ["string", "null"], "description": "What a paused job waits for"},
+          "used_cores": {"type": ["number", "null"], "description": "Cores it uses, with all its processes. Known from the second reading on"},
+          "memory_bytes": {"type": ["integer", "null"], "description": "Of all its processes. Memory they share counts for each"},
+          "processes": {"type": ["integer", "null"]},
+          "waiting_for": {
+            "type": "array",
+            "description": "For each machine that may take it, why it isn't there. Empty once it runs",
+            "items": {
+              "type": "object",
+              "required": ["machine", "code", "detail"],
+              "properties": {
+                "machine": {"type": "string"},
+                "code": {
+                  "type": "string",
+                  "description": "starting: it has room, and the job is about to go there. held: the machine's limits refused it a moment ago. behind: others come first",
+                  "enum": [
+                    "reserved",
+                    "offline",
+                    "held",
+                    "not_preferred",
+                    "starting",
+                    "exclusive",
+                    "same_lane",
+                    "graphics",
+                    "full",
+                    "behind"
+                  ]
+                },
+                "detail": {"type": "string", "description": "For people"}
+              }
+            }
+          }
+        }
+      },
+      "Run": {
+        "type": "object",
+        "description": "A run that ended",
+        "required": [
+          "id",
+          "attempt",
+          "project",
+          "lane",
+          "label",
+          "submitted_by",
+          "machine",
+          "needs",
+          "threads",
+          "exclusive",
+          "pinned_because",
+          "outcome",
+          "exit_code",
+          "queued_at",
+          "started_at",
+          "ended_at",
+          "waited_seconds",
+          "run_seconds",
+          "paused_seconds",
+          "send_seconds",
+          "fetch_seconds",
+          "sent_bytes",
+          "cpu_seconds",
+          "average_cores",
+          "largest_process_bytes"
+        ],
+        "properties": {
+          "id": {"type": "string", "description": "The job. It has several runs if it started again"},
+          "attempt": {"type": "integer"},
+          "project": {"type": "string"},
+          "lane": {"type": "string"},
+          "label": {"type": "string"},
+          "submitted_by": {"type": ["string", "null"]},
+          "machine": {"type": ["string", "null"]},
+          "needs": {"type": "string", "enum": ["cpu", "graphics", "cuda"]},
+          "threads": {"type": "integer"},
+          "exclusive": {"type": "boolean"},
+          "pinned_because": {"type": ["string", "null"]},
+          "outcome": {
+            "type": "string",
+            "description": "passed or failed if the command ended by itself. Otherwise what ended it, such as stopped (its owner took the machine), cancelled, timeout, out of memory, held (it never started), offline, disconnected, not sent"
+          },
+          "exit_code": {"type": "integer"},
+          "queued_at": {"type": "string", "description": "For this run", "format": "date-time"},
+          "started_at": {"type": ["string", "null"], "format": "date-time"},
+          "ended_at": {"type": "string", "format": "date-time"},
+          "waited_seconds": {"type": "number"},
+          "run_seconds": {"type": "number"},
+          "paused_seconds": {"type": "number"},
+          "send_seconds": {"type": "number"},
+          "fetch_seconds": {"type": "number"},
+          "sent_bytes": {"type": "integer"},
+          "cpu_seconds": {"type": ["number", "null"]},
+          "average_cores": {"type": ["number", "null"], "description": "While it wasn't paused"},
+          "largest_process_bytes": {"type": ["integer", "null"], "description": "Peak memory of its largest process"}
+        }
+      },
+      "Sample": {
+        "type": "object",
+        "required": [
+          "at",
+          "cpu_used_percent",
+          "load_1m",
+          "memory_used_percent",
+          "swap_used_bytes",
+          "disk_available_bytes",
+          "disk_read_bytes_per_second",
+          "disk_written_bytes_per_second",
+          "network_received_bytes_per_second",
+          "network_sent_bytes_per_second",
+          "gpu_used_percent",
+          "cpu_celsius",
+          "battery_percent",
+          "latency_ms",
+          "jobs"
+        ],
+        "properties": {
+          "at": {"type": "string", "format": "date-time"},
+          "cpu_used_percent": {"type": ["number", "null"]},
+          "load_1m": {"type": ["number", "null"]},
+          "memory_used_percent": {"type": ["number", "null"]},
+          "swap_used_bytes": {"type": ["integer", "null"]},
+          "disk_available_bytes": {"type": ["integer", "null"]},
+          "disk_read_bytes_per_second": {"type": ["number", "null"]},
+          "disk_written_bytes_per_second": {"type": ["number", "null"]},
+          "network_received_bytes_per_second": {"type": ["number", "null"]},
+          "network_sent_bytes_per_second": {"type": ["number", "null"]},
+          "gpu_used_percent": {"type": ["number", "null"], "description": "The busiest one"},
+          "cpu_celsius": {"type": ["number", "null"]},
+          "battery_percent": {"type": ["integer", "null"]},
+          "latency_ms": {"type": ["number", "null"]},
+          "jobs": {"type": "integer", "description": "Jobs that ran"}
+        }
+      },
+      "Machines": {
+        "type": "object",
+        "required": ["at", "machines"],
+        "properties": {
+          "at": {"type": "string", "format": "date-time"},
+          "machines": {"type": "array", "items": {"$ref": "#/components/schemas/Machine"}}
+        }
+      },
+      "Jobs": {
+        "type": "object",
+        "required": ["at", "jobs"],
+        "properties": {
+          "at": {"type": "string", "format": "date-time"},
+          "jobs": {"type": "array", "items": {"$ref": "#/components/schemas/Job"}}
+        }
+      },
+      "History": {
+        "type": "object",
+        "required": ["at", "hours", "total", "runs"],
+        "properties": {
+          "at": {"type": "string", "format": "date-time"},
+          "hours": {"type": "number"},
+          "total": {"type": "integer", "description": "Runs that match, also those beyond the limit"},
+          "runs": {"type": "array", "description": "Newest first", "items": {"$ref": "#/components/schemas/Run"}}
+        }
+      },
+      "Usage": {
+        "type": "object",
+        "required": ["at", "hours", "by_machine", "by_project", "by_outcome", "by_hour"],
+        "properties": {
+          "at": {"type": "string", "format": "date-time"},
+          "hours": {"type": "number"},
+          "by_machine": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["machine", "runs", "passed", "run_seconds", "cpu_seconds", "sent_bytes", "median_wait_seconds", "p90_wait_seconds"],
+              "properties": {
+                "machine": {"type": ["string", "null"]},
+                "runs": {"type": "integer"},
+                "passed": {"type": "integer"},
+                "run_seconds": {"type": "number"},
+                "cpu_seconds": {"type": "number"},
+                "sent_bytes": {"type": "integer"},
+                "median_wait_seconds": {"type": ["number", "null"]},
+                "p90_wait_seconds": {"type": ["number", "null"], "description": "9 of 10 waited less"}
+              }
+            }
+          },
+          "by_project": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "project",
+                "machine",
+                "runs",
+                "passed",
+                "run_seconds",
+                "cpu_seconds",
+                "sent_bytes",
+                "median_wait_seconds",
+                "p90_wait_seconds"
+              ],
+              "properties": {
+                "project": {"type": "string"},
+                "machine": {"type": ["string", "null"]},
+                "runs": {"type": "integer"},
+                "passed": {"type": "integer"},
+                "run_seconds": {"type": "number"},
+                "cpu_seconds": {"type": "number"},
+                "sent_bytes": {"type": "integer"},
+                "median_wait_seconds": {"type": ["number", "null"]},
+                "p90_wait_seconds": {"type": ["number", "null"], "description": "9 of 10 waited less"}
+              }
+            }
+          },
+          "by_outcome": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "outcome",
+                "machine",
+                "runs",
+                "passed",
+                "run_seconds",
+                "cpu_seconds",
+                "sent_bytes",
+                "median_wait_seconds",
+                "p90_wait_seconds"
+              ],
+              "properties": {
+                "outcome": {"type": "string"},
+                "machine": {"type": ["string", "null"]},
+                "runs": {"type": "integer"},
+                "passed": {"type": "integer"},
+                "run_seconds": {"type": "number"},
+                "cpu_seconds": {"type": "number"},
+                "sent_bytes": {"type": "integer"},
+                "median_wait_seconds": {"type": ["number", "null"]},
+                "p90_wait_seconds": {"type": ["number", "null"], "description": "9 of 10 waited less"}
+              }
+            }
+          },
+          "by_hour": {
+            "type": "array",
+            "description": "Runs count for the hour they ended in",
+            "items": {
+              "type": "object",
+              "required": [
+                "hour",
+                "machine",
+                "runs",
+                "passed",
+                "run_seconds",
+                "cpu_seconds",
+                "sent_bytes",
+                "median_wait_seconds",
+                "p90_wait_seconds"
+              ],
+              "properties": {
+                "hour": {"type": "string", "description": "Its start", "format": "date-time"},
+                "machine": {"type": ["string", "null"]},
+                "runs": {"type": "integer"},
+                "passed": {"type": "integer"},
+                "run_seconds": {"type": "number"},
+                "cpu_seconds": {"type": "number"},
+                "sent_bytes": {"type": "integer"},
+                "median_wait_seconds": {"type": ["number", "null"]},
+                "p90_wait_seconds": {"type": ["number", "null"], "description": "9 of 10 waited less"}
+              }
+            }
+          }
+        }
+      },
+      "Samples": {
+        "type": "object",
+        "required": ["at", "every_seconds", "machines"],
+        "properties": {
+          "at": {"type": "string", "format": "date-time"},
+          "every_seconds": {"type": "integer", "description": "Between two readings. Longer on battery and while nobody looks"},
+          "machines": {
+            "type": "object",
+            "description": "By name, oldest first",
+            "additionalProperties": {"type": "array", "items": {"$ref": "#/components/schemas/Sample"}}
+          }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": ["code", "message"],
+            "properties": {"code": {"type": "string"}, "message": {"type": "string", "description": "For people"}}
+          }
+        }
+      }
+    }
+  }
+}

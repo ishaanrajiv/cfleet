@@ -12,6 +12,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+mod api;
 mod capacity;
 mod classify;
 mod config;
@@ -25,10 +26,12 @@ mod process;
 mod queue;
 mod report;
 mod run;
+mod serve;
 mod setup;
 mod store;
 mod ticket;
 mod transfer;
+mod vitals;
 mod worker;
 use config::*;
 use queue::*;
@@ -94,6 +97,14 @@ enum Action {
         #[arg(long)]
         threads: bool,
     },
+    /// Print a document of the API, such as status, jobs or history?hours=2
+    Api {
+        /// Without one, list them
+        #[arg(default_value = "")]
+        path: String,
+    },
+    /// Offer the API over HTTP, to build dashboards on. It only reads
+    Serve(serve::Serve),
     /// Keep new jobs off a machine, because you need it
     Mine(Mine),
     /// Send jobs to one machine first, for a while. `free auto` ends it
@@ -173,6 +184,8 @@ enum Action {
     },
     #[command(hide = true, name = "__inspect")]
     Inspect,
+    #[command(hide = true, name = "__vitals")]
+    Vitals,
     #[command(hide = true, name = "__check")]
     Check,
     #[command(hide = true, name = "__ticket")]
@@ -517,6 +530,9 @@ fn entry() -> Result<i32> {
         output(limits::inspect(), true);
         return Ok(0);
     }
+    if matches!(action, Action::Vitals) {
+        return vitals::answer();
+    }
     if let Action::Transfer { args } = action {
         return transfer::supervise(args);
     }
@@ -555,7 +571,11 @@ fn entry() -> Result<i32> {
         && !here_report
         && matches!(
             action,
-            Action::Status { .. } | Action::Ledger { .. } | Action::Mine(_) | Action::Free { .. }
+            Action::Status { .. }
+                | Action::Ledger { .. }
+                | Action::Mine(_)
+                | Action::Free { .. }
+                | Action::Api { .. }
         )
     {
         ensure!(
@@ -588,6 +608,8 @@ fn entry() -> Result<i32> {
         eprintln!("cfleet: coordinator unavailable. Showing local records only.");
     }
     match action {
+        Action::Api { path } => return api::print(&home, &path),
+        Action::Serve(s) => return serve::run(&home, pool, s, json),
         Action::Ticket => return ticket::serve(&home, &pool),
         Action::Doctor { machine, local } => {
             return setup::doctor(&home, &pool, machine, local, json);

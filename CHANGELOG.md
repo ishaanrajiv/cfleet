@@ -10,5 +10,6 @@ The first public version.
 
 - Run commands on Linux and macOS machines over SSH, with one queue, thread budgets, owner reservations and a record of every job.
 - `cfleet add` checks a machine and adds it. `cfleet doctor` checks all of them and says how to fix what fails.
+- A read-only API for dashboards and agents: `cfleet api` prints its documents, `cfleet serve` offers them over HTTP, with events and Prometheus metrics.
 - `cfleet guide` prints instructions for agents.
 - Release archives for four platforms, each with the builds for the others.

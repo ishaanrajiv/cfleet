@@ -1,6 +1,6 @@
 # What has been tested
 
-`scripts/test` runs everything that one machine can check: unit tests, and tests that drive the real program with throwaway folders and a stand-in for SSH. They cover queueing and thread budgets, files in both directions, owner reservations, lost connections, cancellation, limits, setup and installation.
+`scripts/test` runs everything that one machine can check: unit tests, and tests that drive the real program with throwaway folders and a stand-in for SSH. They cover queueing and thread budgets, files in both directions, owner reservations, lost connections, cancellation, limits, setup and installation. Every document of the API is checked against its description.
 
 These were also tried on real systems, last on 2026-12-31:
 
