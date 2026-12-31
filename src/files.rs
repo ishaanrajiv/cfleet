@@ -708,6 +708,13 @@ pub fn sweep(base: &Path) {
     }
 }
 
+/// What a file takes on the disk. Its length can be far more: the index files of
+/// Xcode's compile cache are sparse, and say 37 GB where they take a few MB.
+fn on_disk(m: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    m.blocks() * 512
+}
+
 // Only private mirrors with a usage marker are eligible. Never evict receipts,
 // results, or directories a user supplied to the low-level queue.
 pub fn prune(
@@ -756,7 +763,7 @@ pub fn prune(
             .chain(WalkDir::new(&inputs))
             .flatten()
             .filter_map(|e| e.metadata().ok())
-            .map(|m| m.len())
+            .map(|m| on_disk(&m))
             .sum::<u64>();
         total += size;
         if name != keep {
