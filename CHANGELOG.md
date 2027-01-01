@@ -4,6 +4,11 @@ Versions follow [semantic versioning](https://semver.org). Before 1.0, a minor v
 
 Use builds of one version on all sides. `cfleet` sends its own build to the other machines, so updating the coordinator is enough.
 
+## Unreleased
+
+- A machine whose connection keeps dropping is passed over for a while. Jobs went straight back to it and were lost again. The second drop within an hour counts, and each further one makes the rest longer, from 5 to 15 minutes. A job that may run nowhere else waits as long before it starts again. `cfleet api status` gives the reason as `unstable` in `waiting_for`.
+- A job's `attempt` counts the times it started. Turns in which a machine didn't answer or held the job back counted too, so a waiting job could reach more than a hundred.
+
 ## 0.1.2 (2027-01-01)
 
 - On a Mac, a job's CPU time includes the simulators it uses. macOS runs them outside the job, so they counted as nothing, and too many such jobs could start on one Mac. cfleet finds them by the device identifier in the job's commands, such as `xcodebuild -destination id=...`; one that is only named (`name=iPhone 17`) is still left out. Their memory isn't counted.
