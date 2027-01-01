@@ -162,6 +162,8 @@
         "description": "One machine. While it is offline, readings are null and only what it is made of stays.",
         "required": [
           "name",
+          "label",
+          "description",
           "state",
           "blocked",
           "connection",
@@ -181,6 +183,8 @@
         ],
         "properties": {
           "name": {"type": "string", "description": "Its name in machines.toml"},
+          "label": {"type": ["string", "null"], "description": "What to call it on a page, from label in machines.toml. null: use name"},
+          "description": {"type": ["string", "null"], "description": "What it is, for people, from description in machines.toml"},
           "state": {
             "type": "string",
             "description": "In one word. unknown: not asked yet. held: its own limits keep new jobs off. full: no room for another ordinary job",
@@ -450,7 +454,7 @@
           "needs": {"type": "string", "enum": ["cpu", "graphics", "cuda"]},
           "exclusive": {"type": "boolean", "description": "It has or wants the machine for itself"},
           "priority": {"type": "boolean", "description": "Goes ahead of others"},
-          "attempt": {"type": "integer", "description": "How often it was started"},
+          "attempt": {"type": "integer", "description": "How often it was started. A machine that didn't answer or held the job back doesn't count"},
           "pinned_because": {"type": ["string", "null"], "description": "The reason given for one machine"},
           "queued_at": {"type": "string", "format": "date-time"},
           "started_at": {"type": ["string", "null"], "format": "date-time"},
@@ -477,10 +481,11 @@
                 "machine": {"type": "string"},
                 "code": {
                   "type": "string",
-                  "description": "starting: it has room, and the job is about to go there. held: the machine's limits refused it a moment ago. behind: others come first",
+                  "description": "starting: it has room, and the job is about to go there. unstable: its connection keeps dropping, so others go first for a while. held: the machine's limits refused it a moment ago. behind: others come first",
                   "enum": [
                     "reserved",
                     "offline",
+                    "unstable",
                     "held",
                     "not_preferred",
                     "starting",
