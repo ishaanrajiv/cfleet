@@ -2426,6 +2426,33 @@ fn alive(tag: &str) -> usize {
         .count()
 }
 #[test]
+fn work_is_shared_between_machines_of_the_same_order() {
+    let l = Lab::new();
+    l.worker();
+    let p = l.dir.join("state/machines.toml");
+    let cfg = fs::read_to_string(&p).unwrap();
+    let second = format!(
+        "{cfg}\n[machine.second]\nssh='second'\nos='{}'\nthreads=3\norder=-1\n",
+        std::env::consts::OS
+    )
+    .replace("threads=3", "threads=3\nslots=2");
+    fs::write(&p, &second).unwrap();
+    let goes = || l.json(&["where", "run", "next", "true"])["goes"].clone();
+    assert_eq!(goes(), "helper");
+    let long = "until test -f $LAB/finish; do sleep .05; done";
+    let first = l.start(&["run", "first", "-t", "1", long]);
+    l.until(|| l.json(&["status"])["jobs"][0]["machine"] == "helper");
+    assert_eq!(goes(), "second");
+    l.ok(&["free", "helper"]);
+    assert_eq!(goes(), "helper");
+    l.ok(&["free", "auto"]);
+    fs::write(&p, second.replace("order=-1", "order=1")).unwrap();
+    assert_eq!(goes(), "local");
+    fs::write(l.dir.join("finish"), "").unwrap();
+    assert_eq!(first.code(), 0);
+}
+
+#[test]
 fn children_in_their_own_process_group_end_with_the_job() {
     let l = Lab::new();
     l.worker();

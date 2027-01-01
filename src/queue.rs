@@ -43,6 +43,9 @@ pub struct Job {
     pub grant: Option<String>,
     #[serde(default)]
     pub warm: Option<String>,
+    /// Where its lane was built a short while ago. Goes before an even load.
+    #[serde(default)]
+    pub recent: Option<String>,
     pub fingerprint: String,
     #[serde(default)]
     pub family: String,
@@ -67,6 +70,16 @@ impl Job {
     /// How often it really started.
     pub fn starts(&self) -> u32 {
         self.attempt.saturating_sub(self.idle)
+    }
+    /// The threads it has on a machine, or has reserved there.
+    fn holds(&self, name: &str, m: &Machine) -> u32 {
+        if self.reserved.as_deref() == Some(name) {
+            self.want.min(m.most.unwrap_or(m.threads))
+        } else if self.machine.as_deref() == Some(name) {
+            self.threads
+        } else {
+            0
+        }
     }
 }
 /// Who submits: what the caller said, or the session of a tool that sets its
@@ -545,12 +558,7 @@ impl State {
         };
         let time = now();
         for o in &active {
-            let n = if o.reserved.as_deref() == Some(name) {
-                o.want.min(m.most.unwrap_or(m.threads))
-            } else {
-                o.threads
-            };
-            used = used.saturating_add(n);
+            used = used.saturating_add(o.holds(name, m));
             cores += cost(o);
         }
         let left = m.threads.saturating_sub(used);
@@ -587,15 +595,19 @@ impl State {
                     continue;
                 }
                 if ahead.alone {
+                    // A job of unknown length, or past its usual one, is taken
+                    // to go on for half as long again as it has been so.
                     let left = active
                         .iter()
                         .filter_map(|o| {
-                            Some(
-                                o.estimates
-                                    .get(name)?
-                                    .usual_ms?
-                                    .saturating_sub(time.saturating_sub(o.started?)),
-                            )
+                            let ran = time.saturating_sub(o.started?);
+                            let usual = o.estimates.get(name).and_then(|e| e.usual_ms);
+                            let usual = usual.unwrap_or(0);
+                            Some(if usual > ran {
+                                usual - ran
+                            } else {
+                                (ran - usual) / 2
+                            })
                         })
                         .max()
                         .unwrap_or(0);
@@ -640,11 +652,39 @@ impl State {
             want
         })
     }
+    /// The share of its threads that other jobs have.
+    fn load(&self, name: &str, m: &Machine, j: &Job) -> f64 {
+        let others = self.jobs.iter().filter(|o| o.id != j.id && !o.quick);
+        let used: u32 = others.map(|o| o.holds(name, m)).sum();
+        f64::from(used) / f64::from(m.threads.max(1))
+    }
+    /// The first machine with room. Of those with the same order, the one with
+    /// the least to do, unless something speaks for the first.
     pub fn choose(&self, pool: &Pool, j: &Job) -> Option<(String, u32)> {
-        self.preferred(j)
+        let mut open: Vec<_> = self
+            .preferred(j)
             .into_iter()
             .filter(|n| Some(n) != j.machine.as_ref())
-            .find_map(|name| self.room(pool, &name, j).map(|threads| (name, threads)))
+            .filter_map(|name| self.room(pool, &name, j).map(|threads| (name, threads)))
+            .collect();
+        let first = &open.first()?.0;
+        let free = self.free.as_ref().map(|(n, _)| n);
+        let wanted = [
+            j.reserved.as_ref(),
+            j.grant.as_ref(),
+            j.recent.as_ref(),
+            free,
+        ];
+        if wanted.contains(&Some(first)) {
+            return Some(open.swap_remove(0));
+        }
+        let order = pool.machine[first].order;
+        open.into_iter()
+            .filter(|(n, _)| pool.machine[n].order == order)
+            .min_by(|(a, _), (b, _)| {
+                let load = |n: &String| self.load(n, &pool.machine[n], j);
+                load(a).total_cmp(&load(b))
+            })
     }
     pub fn admit(&mut self, pool: &Pool, i: usize) -> Option<Job> {
         let mut job = self.jobs[i].clone();
@@ -925,4 +965,91 @@ pub fn control(home: &Path, pool: &Pool, action: Action, as_json: bool) -> Resul
     }
     output(data, as_json);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn pool(order: i32) -> Pool {
+        let machine = |name: &str, order: i32| {
+            format!("[machine.{name}]\nos='linux'\nthreads=12\nslots=3\norder={order}\n")
+        };
+        toml::from_str(&format!(
+            "local='one'\n{}{}",
+            machine("one", 1),
+            machine("two", order)
+        ))
+        .unwrap()
+    }
+    fn job(id: &str, on: Option<&str>, ran: u64) -> Job {
+        Job {
+            id: id.into(),
+            lane: id.into(),
+            eligible: vec!["one".into(), "two".into()],
+            want: 4,
+            threads: 4,
+            machine: on.map(Into::into),
+            started: on.map(|_| now() - ran),
+            queued: now() - ran,
+            ..Default::default()
+        }
+    }
+    fn usual(mut j: Job, ms: u64) -> Job {
+        for n in &j.eligible {
+            let e = history::Estimate {
+                usual_ms: Some(ms),
+                cores: 1.,
+                ..Default::default()
+            };
+            j.estimates.insert(n.clone(), e);
+        }
+        j
+    }
+    #[test]
+    fn machines_of_one_order_share_the_work() {
+        let goes = |s: &State, p: &Pool, j: &Job| s.choose(p, j).unwrap().0;
+        let (even, ranked) = (pool(1), pool(2));
+        let mut s = State::default();
+        let mut next = job("next", None, 0);
+        assert_eq!(goes(&s, &even, &next), "one");
+        s.jobs.push(job("a", Some("one"), 0));
+        assert_eq!(goes(&s, &even, &next), "two");
+        assert_eq!(goes(&s, &ranked, &next), "one");
+        // What is reserved counts like what runs.
+        let mut moving = job("b", Some("old"), 0);
+        moving.reserved = Some("two".into());
+        s.jobs.push(moving);
+        assert_eq!(goes(&s, &even, &next), "one");
+        s.jobs.push(job("c", Some("one"), 0));
+        assert_eq!(goes(&s, &even, &next), "two");
+        // The lane's last machine and the owner's word go before that.
+        next.recent = Some("one".into());
+        assert_eq!(goes(&s, &even, &next), "one");
+        next.recent = None;
+        s.free = Some(("one".into(), now() + 60_000));
+        assert_eq!(goes(&s, &even, &next), "one");
+    }
+    #[test]
+    fn short_jobs_start_while_a_long_one_keeps_a_machine_from_an_exclusive_one() {
+        let p = pool(1);
+        let fits = |running: Job, next: u64| {
+            let mut exclusive = job("exclusive", None, 1_000_000);
+            exclusive.alone = true;
+            let s = State {
+                jobs: vec![running, exclusive],
+                ..Default::default()
+            };
+            let next = usual(job("next", None, 0), next);
+            s.room(&p, "one", &next).is_some()
+        };
+        let unknown = |ran| job("long", Some("one"), ran);
+        assert!(fits(unknown(1_200_000), 190_000));
+        assert!(!fits(unknown(1_200_000), 700_000));
+        assert!(!fits(unknown(200_000), 190_000));
+        // Past its usual length it counts like one that began then.
+        let known = |ran| usual(unknown(ran), 300_000);
+        assert!(fits(known(100_000), 190_000));
+        assert!(!fits(known(400_000), 190_000));
+        assert!(fits(known(900_000), 190_000));
+    }
 }

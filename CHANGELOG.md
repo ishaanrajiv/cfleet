@@ -4,6 +4,11 @@ Versions follow [semantic versioning](https://semver.org). Before 1.0, a minor v
 
 Use builds of one version on all sides. `cfleet` sends its own build to the other machines, so updating the coordinator is enough.
 
+## Unreleased
+
+- Machines with the same `order` share the work. A job goes to the one with the smaller share of its threads in use. Before, the first by name got every job until it was full. `order` is 0 if you don't set it, so this is the default. To fill one machine first, give it a lower `order`.
+- While an `--alone` job waits for a machine to empty, short jobs start there beside a long one whose length isn't known, or that runs longer than usual. The machine stayed almost empty until the long job ended.
+
 ## 0.3.0 (2027-01-01)
 
 - `failed_output_kb = 16` at the top of `machines.toml` keeps the last 16 KB that a failed job printed. `cfleet failed` lists them and `cfleet failed <id>` prints one. It is off by default, because output can hold secrets. Older versions refuse a `machines.toml` that has it: update first.
