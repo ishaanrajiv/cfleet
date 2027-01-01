@@ -749,30 +749,14 @@ pub fn task(
         .iter()
         .map(|n| (n.clone(), history::estimate(&log, &j, n)))
         .collect();
-    if mac
-        && let Some(last) = log.iter().rev().find(|r| {
-            r.job.project == j.project
-                && r.job.lane == j.lane
-                && r.how == "passed"
-                && now().saturating_sub(r.ended) < 1_800_000
-        })
-    {
-        j.eligible
-            .sort_by_key(|n| Some(n) != last.job.machine.as_ref());
-        j.recent = last.job.machine.clone();
-        j.warm = j
-            .recent
-            .clone()
-            .filter(|name| j.eligible.contains(name) && !pool.machine[name].leaves);
-    }
-    if !mac {
-        j.recent = history::built(&log, &j, history::MEMORY);
-        // A quick look sends no files. Anywhere else it finds an empty folder.
-        if j.quick
-            && let Some(last) = &j.recent
-            && j.eligible.contains(last)
-        {
-            for name in j.eligible.extract_if(.., |n| n != last) {
+    j.recent = history::built(&log, &j, if mac { 1_800_000 } else { history::MEMORY });
+    if let Some(last) = j.recent.clone().filter(|n| j.eligible.contains(n)) {
+        if mac {
+            j.eligible.sort_by_key(|n| *n != last);
+            j.warm = Some(last).filter(|n| !pool.machine[n].leaves);
+        } else if j.quick {
+            // It sends no files. Anywhere else it finds an empty folder.
+            for name in j.eligible.extract_if(.., |n| *n != last) {
                 reasons.insert(name, format!("the lane's files are on {last}"));
             }
         }

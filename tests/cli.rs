@@ -2428,6 +2428,21 @@ threads=2
     );
     assert_eq!(place(&[]), (0, "two\n".into()));
     l.ok(&["mine", "one", "--off"]);
+    // A failed run leaves its build there, and a look elsewhere changes nothing.
+    let goes = |lane: &str| {
+        let args = ["where", "mac", lane, "--needs", "mac", "--no-gpu", "true"];
+        l.json(&args)["goes"].clone()
+    };
+    let fail = [
+        "mac", "broken", "--on", "two", "--why", "fixture", "--no-gpu", "exit 3",
+    ];
+    assert_eq!(l.cmd(&fail).output().unwrap().status.code(), Some(3));
+    assert_eq!(goes("new"), "one");
+    assert_eq!(goes("broken"), "two");
+    l.ok(&[
+        "mac", "broken", "--on", "one", "--why", "fixture", "--quick", "true",
+    ]);
+    assert_eq!(goes("broken"), "two");
     fs::write(l.dir.join("disconnect"), "").unwrap();
     assert_eq!(place(&first), (255, String::new()));
 }
