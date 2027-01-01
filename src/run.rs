@@ -374,7 +374,8 @@ fn direct_job(
             all: false,
         };
         let mut handoff = handoff::Handoff::default();
-        let status = worker::remote(host.zip(bin.as_deref()), &req, || {
+        let tail = tail::Tail::new(pool);
+        let status = worker::remote(host.zip(bin.as_deref()), &req, tail.as_ref(), || {
             let mut p = pulse(&lease, pool, None, &req, &job, &mut handoff)?;
             if let Some(ticket) = &mut ticket {
                 ticket.apply(&mut p)
@@ -403,6 +404,9 @@ fn direct_job(
         }
         if end.how != "held" {
             lease.record(direct_record(job.clone(), &end))?;
+            if let Some(tail) = &tail {
+                tail.keep(home, &job, &end.how)
+            }
         }
         if worker::cancelled() {
             return Ok(worker::cancel_code());
@@ -561,6 +565,7 @@ impl Work<'_> {
         let sent = now();
         let mut ran = 0;
         let mut fetched = 0;
+        let tail = tail::Tail::new(self.pool);
         let end = match uploaded {
             Err(e) => {
                 fault(&format!("{name}: {e:#}"));
@@ -591,7 +596,7 @@ impl Work<'_> {
                     if !j.quick {
                         eprintln!("cfleet: running on {name}");
                     }
-                    worker::remote(host.zip(bin.as_deref()), &req, beat)
+                    worker::remote(host.zip(bin.as_deref()), &req, tail.as_ref(), beat)
                 };
                 ran = now().saturating_sub(sent);
                 if let Err(e) = &done {
@@ -682,6 +687,9 @@ impl Work<'_> {
             send_ms: sent.saturating_sub(start),
             fetch_ms: fetched,
         })?;
+        if let Some(tail) = &tail {
+            tail.keep(self.home, j, &end.how)
+        }
         Ok(end)
     }
 }

@@ -116,6 +116,29 @@ pub fn present(data: &Value) -> bool {
         }
         return true;
     }
+    if let Some(rows) = data["failed"].as_array() {
+        for r in rows {
+            let output = text(&r["output"]);
+            println!(
+                "{}  {}/{}   {}   {} (exit {})",
+                text(&r["id"]),
+                text(&r["project"]),
+                text(&r["lane"]),
+                text(&r["machine"]),
+                text(&r["how"]),
+                r["code"]
+            );
+            if let Some(last) = output.lines().rev().find(|l| !l.trim().is_empty()) {
+                println!("  {}", last.chars().take(160).collect::<String>())
+            }
+        }
+        if rows.is_empty() {
+            println!("No failed job's output is kept")
+        } else {
+            println!("All of one: cfleet failed <id>")
+        }
+        return true;
+    }
     if let Some(count) = data["attempts"].as_u64() {
         println!(
             "{count} job{}   {} waiting   {} running",

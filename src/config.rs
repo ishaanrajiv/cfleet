@@ -91,6 +91,8 @@ pub struct Pool {
     pub coordinator: Option<String>,
     pub offline_wait_secs: Option<u64>,
     pub project_file: Option<String>,
+    /// How much of a failed job's output to keep. Nothing without it.
+    pub failed_output_kb: Option<u32>,
     pub local: String,
     pub machine: Map<String, Machine>,
 }
@@ -164,6 +166,11 @@ impl Pool {
                 "project_file is a file name that ends with .toml"
             );
         }
+        ensure!(
+            pool.failed_output_kb
+                .is_none_or(|kb| (1..=1024).contains(&kb)),
+            "failed_output_kb is a number from 1 to 1024"
+        );
         let mut hosts = std::collections::BTreeSet::new();
         for (name, m) in &pool.machine {
             ensure!(name != "auto", "auto is reserved");

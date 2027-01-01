@@ -765,6 +765,7 @@ pub fn prepare(home: &Path, host: &str, mirror: &str, expected_os: &str) -> Resu
 pub fn remote(
     target: Option<(&str, &str)>,
     req: &Request,
+    tail: Option<&tail::Tail>,
     mut beat: impl FnMut() -> Result<Pulse>,
 ) -> Result<i32> {
     let first = beat()?;
@@ -795,7 +796,12 @@ pub fn remote(
             });
         }
     }
+    let tee = tail
+        .map(|t| tail::Tee::attach(t, &mut command, target.is_some()))
+        .transpose()?;
     let mut child = command.stdin(Stdio::piped()).spawn()?;
+    // It holds the pipes' other ends, which only the job may keep open.
+    drop(command);
     let mut stdin = child.stdin.take().unwrap();
     let sending = (|| -> Result<()> {
         writeln!(
@@ -824,6 +830,9 @@ pub fn remote(
     })();
     drop(stdin);
     let status = child.wait()?;
+    if let Some(tee) = tee {
+        tee.finish()
+    }
     if let Err(e) = sending
         && !e
             .downcast_ref::<std::io::Error>()
