@@ -768,7 +768,8 @@ pub fn task(
         !home.canonicalize()?.starts_with(&root),
         "CFLEET_HOME must be outside the project"
     );
-    let tmp = tempfile::tempdir_in(home)?;
+    files::sweep_scratch(home);
+    let tmp = files::Scratch::new(home)?;
     let stage = tmp.path().join("snapshot");
     let inputs = if t.quick {
         mkdir(&stage)?;
