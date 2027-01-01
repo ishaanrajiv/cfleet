@@ -30,6 +30,7 @@ Jobs never depend on `cfleet serve`. It can stop and start at any time.
 
 For each machine:
 
+- **Name:** the one commands take, and the `label` and `description` you gave it in [`machines.toml`](configuration.md#machines), so a page needs no list of its own
 - **Connection:** connected, offline, disabled or not asked yet. SSH or local, direct or through a VPN, the round trip, when it was last seen, and what is wrong with how to fix it
 - **Load:** cores in use, load averages, memory, swap, disk space and traffic, network traffic, graphics
 - **Hardware and system:** CPU model and cores, memory, operating system and version, architecture, Wi-Fi or Ethernet, when it started

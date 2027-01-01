@@ -15,6 +15,8 @@ Every setting and command in detail. The [README](../README.md) is enough to sta
 
 ```toml
 [machine.builder]
+label = "Build box"
+description = "The tower under the desk"
 ssh = "build-box"
 os = "linux"
 threads = 8
@@ -25,6 +27,8 @@ has = ["rust"]
 may = ["cpu"]
 order = -1
 ```
+
+`label` and `description` are for people: the [API](api.md) gives them to dashboards, and commands still take the name (`builder`). Both are optional.
 
 Lower order wins. Each machine has a total thread budget and a slot limit. A job can start with half its capped request. `gpu_slots` limits concurrent GPU jobs. `may` accepts cpu, draw, timing and cuda. A machine can also specify `enabled = false` or a `never` regex. Use `status --probe` to sample current CPU, memory and power readings. Probing connects to enabled machines and may upload a worker. Plain `status` and `where` read coordinator state only.
 

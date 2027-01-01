@@ -207,6 +207,8 @@ fn machine(s: &State, name: &str, m: &Machine, seen: &Seen) -> Value {
     };
     let mut doc = json!({
         "name":name,
+        "label":m.label,
+        "description":m.description,
         "state":state,
         "blocked":blocked.map(|(code,detail)|json!({"code":code,"detail":detail})),
         "connection":{

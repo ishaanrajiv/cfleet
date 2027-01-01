@@ -3143,6 +3143,31 @@ fn api_describes_machines_and_jobs() {
     assert!(l.ok(&["status"]).contains(std::env::consts::OS));
 }
 #[test]
+fn api_gives_what_people_call_a_machine() {
+    let l = Lab::new();
+    let file = l.dir.join("state/machines.toml");
+    let plain = fs::read_to_string(&file).unwrap();
+    let m = &l.api("machines")["machines"][0];
+    assert!(m["label"].is_null() && m["description"].is_null(), "{m}");
+    fs::write(
+        &file,
+        format!("{plain}label = 'Büro'\ndescription = 'Under the desk'\n"),
+    )
+    .unwrap();
+    let m = &l.api("status")["machines"][0];
+    assert_eq!(
+        (&m["name"], &m["label"], &m["description"]),
+        (&"local".into(), &"Büro".into(), &"Under the desk".into())
+    );
+    for wrong in ["label = ' '", "description = \"two\\nlines\""] {
+        fs::write(&file, format!("{plain}{wrong}\n")).unwrap();
+        let o = l.cmd(&["status"]).output().unwrap();
+        assert!(!o.status.success());
+        let said = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(said.contains("is one line of text"), "{said}");
+    }
+}
+#[test]
 fn api_says_why_a_machine_takes_nothing() {
     let l = Lab::new();
     l.worker();
