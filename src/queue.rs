@@ -43,7 +43,7 @@ pub struct Job {
     pub grant: Option<String>,
     #[serde(default)]
     pub warm: Option<String>,
-    /// Where its lane was built a short while ago. Goes before an even load.
+    /// Where its lane was last built. Goes before an even load.
     #[serde(default)]
     pub recent: Option<String>,
     pub fingerprint: String,
@@ -654,8 +654,9 @@ impl State {
         let used: u32 = others.map(|o| o.holds(name, m)).sum();
         f64::from(used) / f64::from(m.threads.max(1))
     }
-    /// The first machine with room. Of those with the same order, the one with
-    /// the least to do, unless something speaks for the first.
+    /// The first machine with room. Of those with the same order, the one that
+    /// built the lane last, or else the one with the least to do, unless something
+    /// speaks for the first.
     pub fn choose(&self, pool: &Pool, j: &Job) -> Option<(String, u32)> {
         let mut open: Vec<_> = self
             .preferred(j)
@@ -675,6 +676,11 @@ impl State {
             return Some(open.swap_remove(0));
         }
         let order = pool.machine[first].order;
+        let last =
+            |(n, _): &(String, u32)| Some(n) == j.recent.as_ref() && pool.machine[n].order == order;
+        if let Some(i) = open.iter().position(last) {
+            return Some(open.swap_remove(i));
+        }
         open.into_iter()
             .filter(|(n, _)| pool.machine[n].order == order)
             .min_by(|(a, _), (b, _)| {
