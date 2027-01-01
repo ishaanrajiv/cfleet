@@ -29,6 +29,8 @@ fn wait(lease: &Lease, pool: &Pool) -> Result<Option<Job>> {
                     .map(|name| {
                         let reason = if s.blocked(job, name) {
                             "reserved by owner"
+                        } else if s.dropping(name).is_some() {
+                            "its connection keeps dropping"
                         } else if job.retry_after.get(name).is_some_and(|at| *at > now()) {
                             "retry pending"
                         } else if !s.preferred(job).contains(name) {
@@ -404,6 +406,9 @@ fn direct_job(
         if worker::cancelled() {
             return Ok(worker::cancel_code());
         }
+        if host.is_some() && matches!(end.how.as_str(), "connection lost" | "disconnected") {
+            lease.change(|s, _| Ok(s.dropped(name)))?;
+        }
         if end.how != "held" {
             return Ok(end.code);
         }
@@ -411,8 +416,9 @@ fn direct_job(
             s.vacate(i);
             let j = &mut s.jobs[i];
             j.attempt_queued = now();
+            j.idle += 1;
             j.retry_after
-                .insert(name.clone(), now() + 1000 * (1u64 << j.attempt.min(6)));
+                .insert(name.clone(), now() + 1000 * (1u64 << j.idle.min(6)));
             Ok(())
         })?;
     }
@@ -834,6 +840,13 @@ pub fn task(
         }
         if matches!(end.how.as_str(), "lost" | "disconnected") {
             let machine = job.machine.as_ref().unwrap();
+            let rest = lease.change(|s, _| Ok(s.dropped(machine).zip(s.dropping(machine))))?;
+            if let Some((until, times)) = rest {
+                eprintln!(
+                    "cfleet: {machine} dropped its connection {times} times within the hour. Others go first for {} minutes.",
+                    until.saturating_sub(now()).div_ceil(60_000)
+                );
+            }
             if !pool.machine[machine].leaves {
                 fault(&format!(
                     "connection to {machine} lost. Job will not be replayed."
@@ -890,18 +903,23 @@ pub fn task(
                 } else {
                     30_000
                 };
-                s.down.insert(old.clone(), now() + rest);
+                s.rest(&old, now() + rest);
             }
+            let rests = s.down.get(&old).copied().unwrap_or(0);
             let j = &mut s.jobs[i];
+            if matches!(end.how.as_str(), "held" | "offline") {
+                j.idle += 1;
+            }
             if matches!(end.how.as_str(), "stopped" | "lost" | "disconnected") {
                 j.grant = None;
                 j.allowed = None;
             }
             if end.how == "held" || end.how == "graphics unavailable" {
                 j.retry_after
-                    .insert(old, now() + 1000 * (1u64 << j.attempt.min(6)));
+                    .insert(old, now() + 1000 * (1u64 << j.idle.min(6)));
             } else if matches!(end.how.as_str(), "lost" | "disconnected") {
-                j.retry_after.insert(old, now() + 60_000);
+                // Without another machine to go to, it waits as long.
+                j.retry_after.insert(old, rests.max(now() + 60_000));
             } else if end.how == "offline" {
                 j.retry_after.insert(old, now() + 15_000);
             } else if end.how == "not sent" {

@@ -249,6 +249,15 @@ fn waits(s: &State, pool: &Pool, j: &Job, name: &str) -> (&'static str, String) 
             format!("Its owner has it until {}", time(h.until)),
         );
     }
+    if let Some(times) = s.dropping(name) {
+        return (
+            "unstable",
+            format!(
+                "Its connection dropped {times} times within the hour. Others go first until {}",
+                time(s.down[name])
+            ),
+        );
+    }
     if s.down.get(name).is_some_and(|t| *t > at) {
         return ("offline", "It didn't answer a moment ago".into());
     }
@@ -332,7 +341,7 @@ fn job(s: &State, view: &View, j: &Job) -> Value {
         "project":j.project,"lane":j.lane,"label":j.label,"submitted_by":j.who,
         "machine":j.machine,"machines":j.eligible,
         "threads":j.machine.as_ref().map(|_|j.threads),"threads_wanted":j.want,
-        "needs":needs(j),"exclusive":j.alone,"priority":j.owner,"attempt":j.attempt,
+        "needs":needs(j),"exclusive":j.alone,"priority":j.owner,"attempt":j.starts(),
         "pinned_because":j.why,
         "queued_at":time(j.queued),"started_at":when(j.started.filter(|_|j.machine.is_some())),
         "waited_seconds":seconds(match (&j.machine,j.started){
