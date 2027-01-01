@@ -3209,7 +3209,12 @@ fn api_describes_machines_and_jobs() {
     l.until(|| l.dir.join("busy").exists());
     let wait = l.start(&["here", "-t", "4", "-w", "second", "--", "true"]);
     l.until(|| l.json(&["status"])["jobs"].as_array().unwrap().len() == 2);
-    let jobs = l.api("jobs");
+    // A busy machine may give it no time at all in the moment it is read.
+    let mut jobs = Value::Null;
+    l.until(|| {
+        jobs = l.api("jobs");
+        jobs["jobs"][0]["used_cores"].as_f64() > Some(0.)
+    });
     let [first, second] = &jobs["jobs"].as_array().unwrap()[..] else {
         panic!("{jobs}")
     };
@@ -3217,7 +3222,6 @@ fn api_describes_machines_and_jobs() {
         (&first["state"], &first["machine"]),
         (&"running".into(), &"local".into())
     );
-    assert!(first["used_cores"].as_f64() > Some(0.), "{first}");
     assert!(first["memory_bytes"].as_u64() > Some(0));
     assert!(
         !jobs.to_string().contains("while"),
