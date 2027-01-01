@@ -6,28 +6,4 @@ Use builds of one version on all sides. `cfleet` sends its own build to the othe
 
 ## Unreleased
 
-- A machine whose connection keeps dropping is passed over for a while. Jobs went straight back to it and were lost again. The second drop within an hour counts, and each further one makes the rest longer, from 5 to 15 minutes. A job that may run nowhere else waits as long before it starts again. `cfleet api status` gives the reason as `unstable` in `waiting_for`.
-- A job's `attempt` counts the times it started. Turns in which a machine didn't answer or held the job back counted too, so a waiting job could reach more than a hundred.
-
-## 0.1.2 (2027-01-01)
-
-- On a Mac, a job's CPU time includes the simulators it uses. macOS runs them outside the job, so they counted as nothing, and too many such jobs could start on one Mac. cfleet finds them by the device identifier in the job's commands, such as `xcodebuild -destination id=...`; one that is only named (`name=iPhone 17`) is still left out. Their memory isn't counted.
-- Older records of jobs that may draw no longer say how many cores such a job needs. Until it has run again, it counts as 4 cores.
-
-## 0.1.1 (2027-01-01)
-
-- `max_cache_gb` counts what folders take on the disk. It counted the length of sparse files, such as those of Xcode's compile cache, and so deleted folders that were still in use.
-- A job no longer ends when nobody reads the output of cfleet any more, as with `cfleet run ... 2>&1 | head -1`.
-- `skip` takes the wildcards `*` and `?`, as in `skip = ["build-*"]`. They matched nothing before.
-
-## 0.1.0 (2027-01-01)
-
-The first public version.
-
-- Run commands on Linux and macOS machines over SSH, with one queue, thread budgets, owner reservations and a record of every job.
-- `cfleet add` checks a machine and adds it. `cfleet doctor` checks all of them and says how to fix what fails.
-- A read-only API for dashboards and agents: `cfleet api` prints its documents, `cfleet serve` offers them over HTTP, with events and Prometheus metrics.
-- `cfleet guide` prints instructions for agents.
-- `mirrors` keeps lanes in readable folders of your choice on a machine.
-- `project_file` reads project settings kept under another name. `errors.jsonl` records what went wrong in cfleet itself.
-- Release archives for Linux on x86-64 and Arm64 and for macOS on Apple silicon, each with the builds for the others. Intel Macs are not supported.
+- A machine can have a `label` and a `description` in `machines.toml`. The API gives both, so a dashboard can show new machines without a list of its own. Older versions refuse a `machines.toml` that has them: update first.
