@@ -103,6 +103,8 @@ pub struct Record {
     #[serde(default)]
     pub cpu_ms: u64,
     #[serde(default)]
+    pub simulators: Option<u32>,
+    #[serde(default)]
     pub reading: Option<limits::Reading>,
 }
 pub fn read_log(dir: &Path) -> Result<Vec<Record>> {

@@ -60,6 +60,8 @@ pub fn estimate(log: &[Record], j: &Job, name: &str) -> Estimate {
     let cores = percentile(
         costs
             .iter()
+            // Older records of a job that may draw leave out its simulators.
+            .filter(|r| !r.job.gpu || r.simulators.is_some())
             .filter_map(|r| {
                 let active = r.run_ms.saturating_sub(r.paused_ms);
                 (active >= 5000).then(|| r.cpu_ms * 1000 / active)
