@@ -110,6 +110,9 @@ fn one() -> u32 {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Machine {
+    /// Its name for people, where the one commands take isn't enough.
+    pub label: Option<String>,
+    pub description: Option<String>,
     pub os: String,
     pub ssh: Option<String>,
     pub threads: u32,
@@ -169,6 +172,14 @@ impl Pool {
                 matches!(m.os.as_str(), "linux" | "macos"),
                 "{name}: expected linux or macos"
             );
+            for (key, text) in [("label", &m.label), ("description", &m.description)] {
+                ensure!(
+                    text.as_ref().is_none_or(|s| {
+                        !s.trim().is_empty() && s.len() <= 200 && !s.contains(char::is_control)
+                    }),
+                    "{name}: {key} is one line of text, 200 bytes at most"
+                );
+            }
             ensure!(
                 m.threads > 0 && m.slots > 0 && m.most != Some(0),
                 "{name}: invalid capacity"
