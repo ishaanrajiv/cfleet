@@ -231,6 +231,14 @@ enum Plan {
     Run(Task),
     Mac(Task),
 }
+/// One short line: it is shown in lists. Nothing is the same as leaving it out.
+fn caller(s: &str) -> std::result::Result<String, String> {
+    let s = s.trim();
+    if s.len() > 200 || s.chars().any(char::is_control) {
+        return Err("one line of at most 200 bytes".into());
+    }
+    Ok(s.into())
+}
 fn memory(s: &str) -> Result<f64> {
     let n = s.parse()?;
     ensure!(config::gigabytes(n), "expected a number of GB above 0");
@@ -258,8 +266,8 @@ struct Direct {
     /// What to call it in the queue, in place of the command
     #[arg(long)]
     label: Option<String>,
-    /// Who runs it, for `status --threads`
-    #[arg(long)]
+    /// Who runs it: a person, a tool or a session. `status --threads` and the API show it
+    #[arg(long, env = "CFLEET_WHO", value_parser = caller)]
     who: Option<String>,
     /// NAME=value for the job. May be repeated
     #[arg(long)]
@@ -318,6 +326,9 @@ struct Here {
     /// What to call it in the queue
     #[arg(short = 'w', long)]
     what: Option<String>,
+    /// Who runs it: a person, a tool or a session. `status --threads` and the API show it
+    #[arg(long, env = "CFLEET_WHO", value_parser = caller)]
+    who: Option<String>,
     /// Project name to queue it under
     #[arg(short = 'p', long)]
     project: Option<String>,
@@ -372,6 +383,9 @@ struct Task {
     /// normal: don't step back while the owner is active
     #[arg(long,env="CFLEET_PRIORITY",default_value="auto",value_parser=["auto","normal"])]
     priority: String,
+    /// Who runs it: a person, a tool or a session. `status --threads` and the API show it
+    #[arg(long, env = "CFLEET_WHO", value_parser = caller)]
+    who: Option<String>,
     /// Stop it after this many seconds
     #[arg(long)]
     limit: Option<u64>,

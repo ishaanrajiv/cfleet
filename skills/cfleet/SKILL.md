@@ -9,6 +9,7 @@ Otherwise use it only where the user has configured it for the project. Read the
 
 - Start with `cfleet where run <lane> '<command>' --json`. This predicts admission from coordinator state. Check the actual job with `cfleet status --json`.
 - Use `cfleet run <lane> '<command>'` for portable work and `cfleet mac <lane> '<command>'` for work requiring macOS. Use different lanes for independent jobs. Provide `{threads}` to the build tool. Put results in `out/`.
+- Say who you are with `--who <name>`, or set `CFLEET_WHO` once, so that others see whose job it is. Use the name of the tool or session, without private details.
 - Use `cfleet here -t 2 -- <program> <args>` for an operation tied to the local directory. If the owner stops it, report the interruption and respect the reservation.
 - Keep pinning for a real constraint such as a hardware comparison. Pass both `--on` and `--why`. Do not pass a machine choice down to every contributor when a project preference would suffice.
 - With explicit user instruction, reserve a machine using `mine` or set a project preference with `avoid`. Choose a duration matching the request. Check the affected jobs and notify the user about work that cannot restart elsewhere. Use `free` only when the owner says the machine is available.

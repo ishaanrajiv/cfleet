@@ -442,7 +442,7 @@
           "project": {"type": "string"},
           "lane": {"type": "string", "description": "The caller's name for its copy of the project"},
           "label": {"type": "string", "description": "Never the command itself"},
-          "submitted_by": {"type": ["string", "null"], "description": "Who called, if cfleet was told"},
+          "submitted_by": {"type": ["string", "null"], "description": "Who called, if they said so with --who or CFLEET_WHO"},
           "machine": {"type": ["string", "null"], "description": "null while it waits"},
           "machines": {"type": "array", "description": "Those that may take it, the preferred one first", "items": {"type": "string"}},
           "threads": {"type": ["integer", "null"], "description": "Threads it got"},

@@ -4,6 +4,10 @@ Versions follow [semantic versioning](https://semver.org). Before 1.0, a minor v
 
 Use builds of one version on all sides. `cfleet` sends its own build to the other machines, so updating the coordinator is enough.
 
+## Unreleased
+
+- Any tool can say who runs a job: `--who <name>` for `run`, `mac` and `here`, as `queue` had, or `CFLEET_WHO` in the environment for all of them. `cfleet status --threads` shows it and the API gives it as `submitted_by`. Only the sessions of one tool were recognised before.
+
 ## 0.1.2 (2027-01-01)
 
 - On a Mac, a job's CPU time includes the simulators it uses. macOS runs them outside the job, so they counted as nothing, and too many such jobs could start on one Mac. cfleet finds them by the device identifier in the job's commands, such as `xcodebuild -destination id=...`; one that is only named (`name=iPhone 17`) is still left out. Their memory isn't counted.

@@ -56,11 +56,16 @@ impl Job {
         let queued = now();
         Self {
             id: format!("{queued}-{}", std::process::id()),
-            who: env::var("T3CODE_THREAD_ID").ok(),
             queued,
             ..Default::default()
         }
     }
+}
+/// Who submits: what the caller said, or the session of a tool that sets its
+/// own variable.
+pub fn submitter(said: Option<String>) -> Option<String> {
+    said.or_else(|| env::var("T3CODE_THREAD_ID").ok())
+        .filter(|s| !s.is_empty())
 }
 #[derive(Serialize, Deserialize, Default)]
 pub struct State {
