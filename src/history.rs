@@ -20,16 +20,43 @@ pub fn family(cmd: &str) -> String {
             .as_bytes(),
     )
 }
+/// How far back records say something about the next run.
+pub const MEMORY: u64 = 14 * 86_400_000;
 fn related(r: &Record, j: &Job, name: &str) -> bool {
     r.job.machine.as_deref() == Some(name)
         && r.job.project == j.project
         && r.how == "passed"
         && !r.job.quick
-        && now().saturating_sub(r.ended) < 14 * 86400000
+        && now().saturating_sub(r.ended) < MEMORY
 }
 fn percentile(mut values: Vec<u64>) -> Option<u64> {
     values.sort_unstable();
     values.get(values.len() * 3 / 4).copied()
+}
+/// Where the lane was last built, if that ended within so many milliseconds. A
+/// run that failed counts too: what it built is still there. One that only
+/// looked, never started or lost its machine does not, nor one in another folder.
+pub fn built(log: &[Record], j: &Job, within: u64) -> Option<String> {
+    let at = now();
+    log.iter()
+        .rev()
+        .find(|r| {
+            r.job.project == j.project
+                && r.job.lane == j.lane
+                && at.saturating_sub(r.ended) < within
+                && !r.job.quick
+                && !r.job.here
+                // `queue` sends no files. It works in a folder of the caller's.
+                && !r.job.files.is_empty()
+                && r.run_ms > 0
+                && !matches!(
+                    r.how.as_str(),
+                    "not sent" | "graphics unavailable" | "lost" | "disconnected"
+                )
+        })?
+        .job
+        .machine
+        .clone()
 }
 pub fn estimate(log: &[Record], j: &Job, name: &str) -> Estimate {
     let samples: Vec<_> = log
@@ -166,4 +193,53 @@ pub fn placement(s: &State, pool: &Pool, j: &Job, reasons: &Map<String, String>)
     json!({"at":now()/1000,"machines":machines,"goes":goes,"machine":goes,"eligible":j.eligible,"excluded":reasons,"mine":s.mine,
         "needs":if j.cuda{"cuda"}else if j.alone{"timing"}else if j.gpu{"draw"}else{"cpu"},
         "avoid":s.avoid.get(&j.project),"usual_ms":usual,"remote_probed":false})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn what_counts_as_built() {
+        let run = |machine: &str, how: &str| Record {
+            job: Job {
+                project: "p".into(),
+                lane: "l".into(),
+                machine: Some(machine.into()),
+                files: "sent".into(),
+                ..Default::default()
+            },
+            ended: now(),
+            how: how.into(),
+            run_ms: 1,
+            ..serde_json::from_value(json!({
+                "id":"","project":"","lane":"","label":"","who":null,"eligible":[],"want":1,
+                "gpu":false,"alone":false,"owner":false,"here":false,"queued":0,"started":null,
+                "machine":null,"threads":1,"attempt":1,"reserved":null,"why":null,
+                "fingerprint":"","files":"","retry_after":{},
+                "ended":0,"how":"","code":0,"send_ms":0,"fetch_ms":0,"run_ms":0
+            }))
+            .unwrap()
+        };
+        let next = run("", "").job;
+        let last = |r: Record| built(&[run("old", "passed"), r], &next, MEMORY).unwrap();
+        for how in ["passed", "failed", "timeout", "out of memory", "cancelled"] {
+            assert_eq!(last(run("new", how)), "new", "{how}");
+        }
+        for how in ["not sent", "graphics unavailable", "lost", "disconnected"] {
+            assert_eq!(last(run("new", how)), "old", "{how}");
+        }
+        let but = |change: fn(&mut Record)| {
+            let mut r = run("new", "passed");
+            change(&mut r);
+            last(r)
+        };
+        assert_eq!(but(|r| r.job.quick = true), "old");
+        assert_eq!(but(|r| r.job.here = true), "old");
+        assert_eq!(but(|r| r.job.files.clear()), "old");
+        assert_eq!(but(|r| r.run_ms = 0), "old");
+        assert_eq!(but(|r| r.ended -= MEMORY), "old");
+        assert_eq!(but(|r| r.job.lane = "other".into()), "old");
+        assert_eq!(but(|r| r.job.project = "other".into()), "old");
+        assert_eq!(built(&[], &next, MEMORY), None);
+    }
 }

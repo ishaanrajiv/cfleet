@@ -161,6 +161,20 @@ exec sh -c "$*"
         ));
         fs::write(p, cfg).unwrap();
     }
+    /// Two workers of one order, helper and second, with room for two jobs each.
+    fn second(&self) -> (PathBuf, String) {
+        self.worker();
+        let p = self.dir.join("state/machines.toml");
+        let cfg = fs::read_to_string(&p).unwrap();
+        let cfg = format!(
+            "{cfg}\n[machine.second]\nssh='second'\nos='{}'\nthreads=3\norder=-1\n",
+            std::env::consts::OS
+        )
+        .replace("threads=3", "threads=3\nslots=2");
+        fs::write(&p, &cfg).unwrap();
+        fs::create_dir(self.dir.join("second-worker")).unwrap();
+        (p, cfg)
+    }
     fn start(&self, a: &[&str]) -> Running {
         Running(
             self.cmd(a)
@@ -2428,15 +2442,7 @@ fn alive(tag: &str) -> usize {
 #[test]
 fn work_is_shared_between_machines_of_the_same_order() {
     let l = Lab::new();
-    l.worker();
-    let p = l.dir.join("state/machines.toml");
-    let cfg = fs::read_to_string(&p).unwrap();
-    let second = format!(
-        "{cfg}\n[machine.second]\nssh='second'\nos='{}'\nthreads=3\norder=-1\n",
-        std::env::consts::OS
-    )
-    .replace("threads=3", "threads=3\nslots=2");
-    fs::write(&p, &second).unwrap();
+    let (p, second) = l.second();
     let goes = || l.json(&["where", "run", "next", "true"])["goes"].clone();
     assert_eq!(goes(), "helper");
     let long = "until test -f $LAB/finish; do sleep .05; done";
@@ -2450,6 +2456,90 @@ fn work_is_shared_between_machines_of_the_same_order() {
     assert_eq!(goes(), "local");
     fs::write(l.dir.join("finish"), "").unwrap();
     assert_eq!(first.code(), 0);
+}
+
+#[test]
+fn a_lane_goes_back_to_the_machine_that_built_it() {
+    let l = Lab::new();
+    let (p, cfg) = l.second();
+    let goes = |lane: &str| l.json(&["where", "run", lane, "true"])["goes"].clone();
+    let ran = || l.ok(&["run", "next", "echo $CFLEET_MACHINE"]);
+    let long = "until test -f $LAB/finish; do sleep .05; done";
+    let busy = |lane: &str, threads: &str| {
+        let job = l.start(&[
+            "run", lane, "--on", "helper", "--why", "test", "-t", threads, long,
+        ]);
+        l.until(|| {
+            let jobs = l.json(&["status"])["jobs"].clone();
+            let mut jobs = jobs.as_array().unwrap().iter();
+            jobs.any(|j| j["lane"] == lane && j["machine"] == "helper")
+        });
+        job
+    };
+    assert_eq!(ran(), "helper\n");
+    let one = busy("one", "1");
+    assert_eq!(goes("next"), "helper");
+    assert_eq!(ran(), "helper\n");
+    // One without a history goes by load.
+    assert_eq!(goes("new"), "second");
+    // Without room there it goes on at once.
+    let two = busy("two", "2");
+    assert_eq!(goes("next"), "second");
+    let failed = l.cmd(&["run", "next", "exit 3"]).output().unwrap();
+    assert_eq!(failed.status.code(), Some(3));
+    fs::write(l.dir.join("finish"), "").unwrap();
+    assert_eq!([one.code(), two.code()], [0, 0]);
+    // The failed run left its build there. Helper is the first by name.
+    assert_eq!(goes("new"), "helper");
+    assert_eq!(goes("next"), "second");
+    assert_eq!(ran(), "second\n");
+    // What the owner says goes first.
+    l.ok(&["free", "helper"]);
+    assert_eq!(goes("next"), "helper");
+    l.ok(&["free", "auto"]);
+    l.ok(&["mine", "second"]);
+    assert_eq!(goes("next"), "helper");
+    l.ok(&["mine", "second", "--off"]);
+    l.ok(&["avoid", "second", "--why", "test"]);
+    assert_eq!(goes("next"), "helper");
+    l.ok(&["avoid", "second", "--off"]);
+    assert_eq!(goes("next"), "second");
+    fs::write(&p, cfg.replacen("order=-1", "order=-2", 1)).unwrap();
+    assert_eq!(goes("next"), "helper");
+}
+#[test]
+fn a_quick_look_goes_where_the_lane_is() {
+    let l = Lab::new();
+    let (p, cfg) = l.second();
+    fs::write(l.project.join("value"), "original").unwrap();
+    l.ok(&["run", "next", "--on", "second", "--why", "test", "true"]);
+    let look = ["run", "next", "--quick", "cat value"];
+    assert_eq!(l.ok(&look), "original");
+    // Not even a lower order or the owner's word put the files elsewhere.
+    fs::write(&p, cfg.replacen("order=-1", "order=-2", 1)).unwrap();
+    l.ok(&["free", "helper"]);
+    assert_eq!(l.ok(&look), "original");
+    l.ok(&["free", "auto"]);
+    fs::write(&p, cfg).unwrap();
+    // A look elsewhere doesn't take the lane along.
+    l.ok(&[
+        "run", "next", "--on", "helper", "--why", "test", "--quick", "true",
+    ]);
+    assert_eq!(l.json(&["where", "run", "next", "true"])["goes"], "second");
+    // It waits for its machine.
+    let long = "until test -f $LAB/finish; do sleep .05; done";
+    let alone = l.start(&[
+        "run", "alone", "--on", "second", "--why", "test", "--alone", long,
+    ]);
+    l.until(|| l.json(&["status"])["jobs"][0]["machine"] == "second");
+    let plan = l.json(&["where", "run", "next", "--quick", "cat value"]);
+    assert!(plan["goes"].is_null());
+    assert_eq!(plan["eligible"], serde_json::json!(["second"]));
+    assert_eq!(plan["excluded"]["helper"], "the lane's files are on second");
+    let waits = l.start(&look);
+    l.until(|| l.json(&["status"])["jobs"].as_array().unwrap().len() == 2);
+    fs::write(l.dir.join("finish"), "").unwrap();
+    assert_eq!([alone.code(), waits.code()], [0, 0]);
 }
 
 #[test]

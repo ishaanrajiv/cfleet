@@ -721,7 +721,7 @@ pub fn task(
     }
     let Placement {
         eligible,
-        reasons,
+        mut reasons,
         gpu,
         cuda,
     } = project.eligible(pool, &t, mac)?;
@@ -764,6 +764,18 @@ pub fn task(
             .recent
             .clone()
             .filter(|name| j.eligible.contains(name) && !pool.machine[name].leaves);
+    }
+    if !mac {
+        j.recent = history::built(&log, &j, history::MEMORY);
+        // A quick look sends no files. Anywhere else it finds an empty folder.
+        if j.quick
+            && let Some(last) = &j.recent
+            && j.eligible.contains(last)
+        {
+            for name in j.eligible.extract_if(.., |n| n != last) {
+                reasons.insert(name, format!("the lane's files are on {last}"));
+            }
+        }
     }
     if plan {
         let prediction = edit(home, |s| {
