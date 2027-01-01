@@ -30,7 +30,11 @@ pub struct Job {
     pub started: Option<u64>,
     pub machine: Option<String>,
     pub threads: u32,
+    /// Turns it took. Names its folders on the machines, so it never goes back.
     pub attempt: u32,
+    /// Turns in which nothing ran: the machine didn't answer, or held it.
+    #[serde(default)]
+    pub idle: u32,
     pub reserved: Option<String>,
     pub why: Option<String>,
     #[serde(default)]
@@ -60,6 +64,10 @@ impl Job {
             ..Default::default()
         }
     }
+    /// How often it really started.
+    pub fn starts(&self) -> u32 {
+        self.attempt.saturating_sub(self.idle)
+    }
 }
 /// Who submits: what the caller said, or the session of a tool that sets its
 /// own variable.
@@ -76,6 +84,9 @@ pub struct State {
     /// Machines that didn't answer, and until when others go first.
     #[serde(default)]
     pub down: Map<String, u64>,
+    /// When machines lost a job's connection, over the last DROPS_KEPT.
+    #[serde(default)]
+    pub drops: Map<String, Vec<u64>>,
     /// Exclusive jobs that ran one after another on a machine.
     #[serde(default)]
     pub rows: Map<String, Row>,
@@ -87,6 +98,11 @@ pub struct Row {
     spent: u64,
     ended: u64,
 }
+// One lost connection can be chance. A machine that loses another within the
+// hour is passed over, longer each time. Its jobs on one link go together.
+const DROPS_KEPT: u64 = 3_600_000;
+const SAME_DROP: u64 = 60_000;
+const DROP_REST: u64 = 300_000;
 const ROW: u64 = 300_000;
 const ROW_GAP: u64 = 10_000;
 #[derive(Serialize, Deserialize)]
@@ -172,6 +188,10 @@ pub fn edit<T>(dir: &Path, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T>
         s.free = None
     }
     s.down.retain(|_, until| *until > at);
+    s.drops.retain(|_, times| {
+        times.retain(|t| at.saturating_sub(*t) < DROPS_KEPT);
+        !times.is_empty()
+    });
     s.rows
         .retain(|_, row| at.saturating_sub(row.ended) < ROW_GAP);
     let mut dead = Vec::new();
@@ -299,7 +319,9 @@ impl<'a> Lease<'a> {
             f(s, i)
         })
     }
-    pub fn record(&self, r: Record) -> Result<()> {
+    pub fn record(&self, mut r: Record) -> Result<()> {
+        r.job.attempt = r.job.starts();
+        r.job.idle = 0;
         // Logging must not wait on a busy admission mutex. Never leave a
         // partial record visible when compacting an oversized ledger.
         let writer = File::options()
@@ -364,6 +386,36 @@ impl State {
         job.grant = Some(name.clone());
         eprintln!("cfleet: the owner allows this job on {name}");
         Ok(())
+    }
+    /// Others go first until then, or longer if that was said before.
+    pub fn rest(&mut self, name: &str, until: u64) {
+        let old = self.down.entry(name.into()).or_default();
+        *old = until.max(*old);
+    }
+    /// A job lost its connection there. Until when others go first, if this
+    /// keeps happening.
+    pub fn dropped(&mut self, name: &str) -> Option<u64> {
+        let at = now();
+        let times = self.drops.entry(name.into()).or_default();
+        if times
+            .last()
+            .is_none_or(|t| at.saturating_sub(*t) >= SAME_DROP)
+        {
+            times.push(at);
+        }
+        let again = times.len() as u64 - 1;
+        if again == 0 {
+            return None;
+        }
+        self.rest(name, at + DROP_REST * again.min(3));
+        self.down.get(name).copied()
+    }
+    /// How often its connection dropped within the hour, while it is passed
+    /// over for that.
+    pub fn dropping(&self, name: &str) -> Option<usize> {
+        let rests = self.down.get(name).is_some_and(|until| *until > now());
+        let times = self.drops.get(name).map_or(0, Vec::len);
+        (rests && times > 1).then_some(times)
     }
     /// The job leaves its machine. Which one that was.
     pub fn vacate(&mut self, i: usize) -> Option<String> {
@@ -681,6 +733,7 @@ pub fn control(home: &Path, pool: &Pool, action: Action, as_json: bool) -> Resul
                     .into_iter()
                     .map(|j| {
                         let mut data = json!(&j);
+                        data["attempt"] = json!(j.starts());
                         if let Some(n) = &j.machine {
                             data["usual_ms"] = json!(j.estimates.get(n).and_then(|e| e.usual_ms));
                             data["elapsed_ms"] =

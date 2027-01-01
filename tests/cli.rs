@@ -443,6 +443,7 @@ fn offline_fallback() {
     let ledger = l.json(&["ledger", "--ends"]);
     assert_eq!(ledger["attempts"], 1);
     assert_eq!(ledger["ends"]["passed"], 1);
+    assert_eq!(l.json(&["ledger", "--jobs"])["jobs"][0]["attempt"], 1);
     let path = l.dir.join("state/machines.toml");
     fs::write(
         &path,
@@ -605,6 +606,50 @@ fn killed_waiter_does_not_block() {
     l.ok(&["mine", "local", "--off"]);
     assert_eq!(l.json(&["status"])["machines"][0]["waiting"], 0);
     assert_eq!(l.start(&["here", "--", "true"]).code(), 0);
+}
+#[test]
+fn what_a_killed_caller_leaves_is_deleted() {
+    let l = Lab::new();
+    let state = l.dir.join("state");
+    let old = |path: &Path, seconds: u64| {
+        let at = std::time::SystemTime::now() - Duration::from_secs(seconds);
+        fs::File::open(path).unwrap().set_modified(at).unwrap();
+    };
+    let copies = || -> Vec<PathBuf> {
+        fs::read_dir(&state)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().join("snapshot").is_dir())
+            .map(|e| e.path())
+            .collect()
+    };
+    l.ok(&["mine", "local"]);
+    let waiting = |lane: &str| {
+        let before = copies();
+        let job = l.start(&["run", lane, "true"]);
+        let new = || copies().into_iter().find(|p| !before.contains(p));
+        l.until(|| new().is_some());
+        let new = new().unwrap();
+        l.until(|| fs::read_to_string(state.join("state.json")).is_ok_and(|s| s.contains(lane)));
+        (job, new)
+    };
+    let (mut killed, left) = waiting("killed");
+    let (_alive, used) = waiting("alive");
+    killed.0.kill().unwrap();
+    killed.0.wait().unwrap();
+    assert!(left.exists());
+    // As versions without a lock named them, in use by one until lately.
+    let (ancient, recent) = (state.join(".tmpAncien"), state.join(".tmpRecent"));
+    for path in [&ancient, &recent] {
+        fs::create_dir_all(path.join("snapshot")).unwrap();
+    }
+    for path in [&left, &used, &recent] {
+        old(path, 3600);
+    }
+    old(&ancient, 3 * 86400);
+    let _next = waiting("next");
+    assert!(!left.exists() && !ancient.exists());
+    assert!(used.exists() && recent.exists());
 }
 #[test]
 fn preserve_local_output_until_recovered() {
@@ -2690,6 +2735,55 @@ fn a_machine_that_does_not_answer_is_left_alone_by_the_next_job() {
         "helper\n"
     );
 }
+#[test]
+fn a_machine_whose_connection_keeps_dropping_rests() {
+    let l = Lab::new();
+    l.worker();
+    fs::write(l.dir.join("drop"), "").unwrap();
+    fs::write(l.dir.join("reconnect"), "").unwrap();
+    let running = l.dir.join("running");
+    let drops = |lane: &str| {
+        let _ = fs::remove_file(&running);
+        let job = l.start(&["run", lane, "touch $LAB/running; sleep 30"]);
+        assert_eq!(job.code(), 255);
+    };
+    let state = l.dir.join("state/state.json");
+    let read = || serde_json::from_str::<Value>(&fs::read_to_string(&state).unwrap()).unwrap();
+    // As if the last drop was ten minutes ago.
+    let later = || {
+        let mut s = read();
+        for t in s["drops"]["helper"].as_array_mut().unwrap() {
+            *t = (t.as_u64().unwrap() - 600_000).into();
+        }
+        fs::write(&state, s.to_string()).unwrap();
+    };
+    drops("one");
+    assert!(read()["down"]["helper"].is_null(), "one drop can be chance");
+    // Another job that was lost with it is the same drop.
+    drops("two");
+    assert!(read()["down"]["helper"].is_null());
+    later();
+    drops("three");
+    assert!(read()["down"]["helper"].is_number());
+    assert_eq!(
+        l.ok(&["run", "four", "echo $CFLEET_MACHINE"]).trim(),
+        "local"
+    );
+    // A job that may go nowhere else waits as long, and says why.
+    later();
+    let cfg = l.dir.join("state/machines.toml");
+    fs::write(&cfg, fs::read_to_string(&cfg).unwrap() + "leaves=true\n").unwrap();
+    fs::remove_file(&running).unwrap();
+    let pinned = "touch $LAB/running; sleep 30";
+    let _job = l.start(&["run", "five", "--on", "helper", "--why", "test", pinned]);
+    let job = || l.api("status")["jobs"][0].clone();
+    l.until(|| job()["waiting_for"][0]["code"] == "unstable");
+    assert_eq!(job()["attempt"], 1);
+    let s = read();
+    let wait = s["jobs"][0]["retry_after"]["helper"].as_u64().unwrap()
+        - s["drops"]["helper"][2].as_u64().unwrap();
+    assert!((600_000..660_000).contains(&wait), "{wait}");
+}
 #[cfg(target_os = "linux")]
 #[test]
 fn here_reads_the_callers_terminal() {
@@ -3167,6 +3261,31 @@ fn api_describes_machines_and_jobs() {
         std::env::consts::OS
     );
     assert!(l.ok(&["status"]).contains(std::env::consts::OS));
+}
+#[test]
+fn api_gives_what_people_call_a_machine() {
+    let l = Lab::new();
+    let file = l.dir.join("state/machines.toml");
+    let plain = fs::read_to_string(&file).unwrap();
+    let m = &l.api("machines")["machines"][0];
+    assert!(m["label"].is_null() && m["description"].is_null(), "{m}");
+    fs::write(
+        &file,
+        format!("{plain}label = 'Büro'\ndescription = 'Under the desk'\n"),
+    )
+    .unwrap();
+    let m = &l.api("status")["machines"][0];
+    assert_eq!(
+        (&m["name"], &m["label"], &m["description"]),
+        (&"local".into(), &"Büro".into(), &"Under the desk".into())
+    );
+    for wrong in ["label = ' '", "description = \"two\\nlines\""] {
+        fs::write(&file, format!("{plain}{wrong}\n")).unwrap();
+        let o = l.cmd(&["status"]).output().unwrap();
+        assert!(!o.status.success());
+        let said = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(said.contains("is one line of text"), "{said}");
+    }
 }
 #[test]
 fn api_says_why_a_machine_takes_nothing() {
