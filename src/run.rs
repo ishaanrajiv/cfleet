@@ -759,9 +759,9 @@ pub fn task(
     {
         j.eligible
             .sort_by_key(|n| Some(n) != last.job.machine.as_ref());
-        j.warm = last
-            .job
-            .machine
+        j.recent = last.job.machine.clone();
+        j.warm = j
+            .recent
             .clone()
             .filter(|name| j.eligible.contains(name) && !pool.machine[name].leaves);
     }
