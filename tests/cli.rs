@@ -336,6 +336,32 @@ fn eligibility_and_soft_avoid() {
     assert!(!l.dir.join("transport").exists());
 }
 #[test]
+fn any_tool_can_say_who_runs_a_job() {
+    let l = Lab::new();
+    let who = |args: &[&str], name: Option<&str>| {
+        let mut c = l.cmd(args);
+        if let Some(name) = name {
+            c.env("CFLEET_WHO", name);
+        }
+        success(c.output().unwrap());
+        l.api("history?hours=1")["runs"][0]["submitted_by"].clone()
+    };
+    let here = ["here", "--", "true"];
+    let run = ["run", "a", "true"];
+    for job in [&here[..], &run[..]] {
+        assert_eq!(who(job, Some("nightly build")), "nightly build");
+        assert_eq!(who(job, None), "owner-id", "a session it knows");
+        assert_eq!(who(job, Some("")), Value::Null);
+    }
+    assert_eq!(
+        who(&["here", "--who", "me", "--", "true"], Some("nightly")),
+        "me"
+    );
+    assert_eq!(who(&["run", "a", "--who", "me", "true"], None), "me");
+    let o = l.cmd(&["run", "a", "--who", "two\nlines", "true"]).output();
+    assert!(!o.unwrap().status.success());
+}
+#[test]
 fn mine_clears_free_and_stops_here() {
     let l = Lab::new();
     l.ok(&["free", "local"]);
