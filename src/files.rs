@@ -356,8 +356,8 @@ pub fn snapshot(
                 "invalid lane path {path:?}"
             );
         }
-        let scratch = tempfile::tempdir_in(home)?;
-        let scratch = scratch.path().canonicalize()?;
+        let folder = Scratch::new(home)?;
+        let scratch = folder.path().canonicalize()?;
         let mut base = Project {
             skip: p.skip.clone(),
             allow_private: p.allow_private.clone(),
@@ -520,7 +520,7 @@ impl Receipt {
             .machine
             .get(&self.machine)
             .context("missing result host")?;
-        let temp = tempfile::tempdir_in(home)?;
+        let temp = Scratch::new(home)?;
         let base = if let Some(host) = &m.ssh {
             sync(
                 Some(host),
@@ -714,6 +714,54 @@ pub fn retain(base: &Path, incoming: &Path, mirror: &str) -> Result<()> {
     Ok(())
 }
 
+/// A caller's own folder in the state directory, locked for as long as it is
+/// in use. One that was killed can't delete it, so the next caller does.
+pub struct Scratch {
+    dir: tempfile::TempDir,
+    _lock: fs::File,
+}
+impl Scratch {
+    pub fn new(home: &Path) -> Result<Self> {
+        let dir = tempfile::Builder::new().prefix(SCRATCH).tempdir_in(home)?;
+        let lock = fs::File::open(dir.path())?;
+        lock.lock()?;
+        Ok(Self { dir, _lock: lock })
+    }
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+const SCRATCH: &str = "scratch-";
+/// Deletes the folders of callers that are gone. Up to 0.1.2 they were named
+/// .tmp and had no lock, so those go by their age.
+pub fn sweep_scratch(home: &Path) {
+    for e in fs::read_dir(home).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        // A new folder isn't locked for a moment.
+        let least = if name.starts_with(SCRATCH) {
+            60
+        } else if name.starts_with(".tmp") {
+            2 * 86400
+        } else {
+            continue;
+        };
+        if !e.file_type().is_ok_and(|t| t.is_dir()) || !older(&e, least) {
+            continue;
+        }
+        if let Ok(lock) = fs::File::open(e.path())
+            && lock.try_lock().is_ok()
+        {
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
+}
+fn older(e: &fs::DirEntry, seconds: u64) -> bool {
+    e.metadata()
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() > seconds))
+}
+
 /// What callers that are gone left behind: uploads of a day ago, results of a week ago.
 pub fn sweep(base: &Path) {
     for (name, days) in [("incoming", 1), ("results", 7)] {
@@ -722,11 +770,7 @@ pub fn sweep(base: &Path) {
             .flatten()
             .flatten()
         {
-            let old = e
-                .metadata()
-                .and_then(|m| m.modified())
-                .is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() > days * 86400));
-            if old && e.file_type().is_ok_and(|t| t.is_dir()) {
+            if older(&e, days * 86400) && e.file_type().is_ok_and(|t| t.is_dir()) {
                 let _ = fs::remove_dir_all(e.path());
             }
         }

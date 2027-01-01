@@ -581,6 +581,50 @@ fn killed_waiter_does_not_block() {
     assert_eq!(l.start(&["here", "--", "true"]).code(), 0);
 }
 #[test]
+fn what_a_killed_caller_leaves_is_deleted() {
+    let l = Lab::new();
+    let state = l.dir.join("state");
+    let old = |path: &Path, seconds: u64| {
+        let at = std::time::SystemTime::now() - Duration::from_secs(seconds);
+        fs::File::open(path).unwrap().set_modified(at).unwrap();
+    };
+    let copies = || -> Vec<PathBuf> {
+        fs::read_dir(&state)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().join("snapshot").is_dir())
+            .map(|e| e.path())
+            .collect()
+    };
+    l.ok(&["mine", "local"]);
+    let waiting = |lane: &str| {
+        let before = copies();
+        let job = l.start(&["run", lane, "true"]);
+        let new = || copies().into_iter().find(|p| !before.contains(p));
+        l.until(|| new().is_some());
+        let new = new().unwrap();
+        l.until(|| fs::read_to_string(state.join("state.json")).is_ok_and(|s| s.contains(lane)));
+        (job, new)
+    };
+    let (mut killed, left) = waiting("killed");
+    let (_alive, used) = waiting("alive");
+    killed.0.kill().unwrap();
+    killed.0.wait().unwrap();
+    assert!(left.exists());
+    // As versions without a lock named them, in use by one until lately.
+    let (ancient, recent) = (state.join(".tmpAncien"), state.join(".tmpRecent"));
+    for path in [&ancient, &recent] {
+        fs::create_dir_all(path.join("snapshot")).unwrap();
+    }
+    for path in [&left, &used, &recent] {
+        old(path, 3600);
+    }
+    old(&ancient, 3 * 86400);
+    let _next = waiting("next");
+    assert!(!left.exists() && !ancient.exists());
+    assert!(used.exists() && recent.exists());
+}
+#[test]
 fn preserve_local_output_until_recovered() {
     let l = Lab::new();
     let j=l.start(&["run","test","mkdir -p out; echo built > out/data; touch $LAB/started; until test -e $LAB/release; do sleep .05; done"]);

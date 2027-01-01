@@ -4,6 +4,10 @@ Versions follow [semantic versioning](https://semver.org). Before 1.0, a minor v
 
 Use builds of one version on all sides. `cfleet` sends its own build to the other machines, so updating the coordinator is enough.
 
+## Unreleased
+
+- A caller that is killed leaves the copy of its inputs in the state directory. The next job deletes it. These copies stayed forever before. Those of older versions, named `.tmp`, go after two days.
+
 ## 0.1.2 (2027-01-01)
 
 - On a Mac, a job's CPU time includes the simulators it uses. macOS runs them outside the job, so they counted as nothing, and too many such jobs could start on one Mac. cfleet finds them by the device identifier in the job's commands, such as `xcodebuild -destination id=...`; one that is only named (`name=iPhone 17`) is still left out. Their memory isn't counted.
