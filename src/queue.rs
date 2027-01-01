@@ -595,19 +595,15 @@ impl State {
                     continue;
                 }
                 if ahead.alone {
-                    // A job of unknown length, or past its usual one, is taken
-                    // to go on for half as long again as it has been so.
                     let left = active
                         .iter()
                         .filter_map(|o| {
-                            let ran = time.saturating_sub(o.started?);
-                            let usual = o.estimates.get(name).and_then(|e| e.usual_ms);
-                            let usual = usual.unwrap_or(0);
-                            Some(if usual > ran {
-                                usual - ran
-                            } else {
-                                (ran - usual) / 2
-                            })
+                            Some(
+                                o.estimates
+                                    .get(name)?
+                                    .usual_ms?
+                                    .saturating_sub(time.saturating_sub(o.started?)),
+                            )
                         })
                         .max()
                         .unwrap_or(0);
@@ -972,7 +968,7 @@ mod tests {
     use super::*;
     fn pool(order: i32) -> Pool {
         let machine = |name: &str, order: i32| {
-            format!("[machine.{name}]\nos='linux'\nthreads=12\nslots=3\norder={order}\n")
+            format!("[machine.{name}]\nos='linux'\nthreads=100\nslots=10\norder={order}\n")
         };
         toml::from_str(&format!(
             "local='one'\n{}{}",
@@ -981,46 +977,35 @@ mod tests {
         ))
         .unwrap()
     }
-    fn job(id: &str, on: Option<&str>, ran: u64) -> Job {
+    fn job(id: &str, on: Option<&str>) -> Job {
         Job {
             id: id.into(),
             lane: id.into(),
             eligible: vec!["one".into(), "two".into()],
-            want: 4,
-            threads: 4,
+            want: 10,
+            threads: 10,
             machine: on.map(Into::into),
-            started: on.map(|_| now() - ran),
-            queued: now() - ran,
+            started: on.map(|_| now()),
+            queued: now(),
             ..Default::default()
         }
-    }
-    fn usual(mut j: Job, ms: u64) -> Job {
-        for n in &j.eligible {
-            let e = history::Estimate {
-                usual_ms: Some(ms),
-                cores: 1.,
-                ..Default::default()
-            };
-            j.estimates.insert(n.clone(), e);
-        }
-        j
     }
     #[test]
     fn machines_of_one_order_share_the_work() {
         let goes = |s: &State, p: &Pool, j: &Job| s.choose(p, j).unwrap().0;
         let (even, ranked) = (pool(1), pool(2));
         let mut s = State::default();
-        let mut next = job("next", None, 0);
+        let mut next = job("next", None);
         assert_eq!(goes(&s, &even, &next), "one");
-        s.jobs.push(job("a", Some("one"), 0));
+        s.jobs.push(job("a", Some("one")));
         assert_eq!(goes(&s, &even, &next), "two");
         assert_eq!(goes(&s, &ranked, &next), "one");
         // What is reserved counts like what runs.
-        let mut moving = job("b", Some("old"), 0);
+        let mut moving = job("b", Some("old"));
         moving.reserved = Some("two".into());
         s.jobs.push(moving);
         assert_eq!(goes(&s, &even, &next), "one");
-        s.jobs.push(job("c", Some("one"), 0));
+        s.jobs.push(job("c", Some("one")));
         assert_eq!(goes(&s, &even, &next), "two");
         // The lane's last machine and the owner's word go before that.
         next.recent = Some("one".into());
@@ -1028,28 +1013,5 @@ mod tests {
         next.recent = None;
         s.free = Some(("one".into(), now() + 60_000));
         assert_eq!(goes(&s, &even, &next), "one");
-    }
-    #[test]
-    fn short_jobs_start_while_a_long_one_keeps_a_machine_from_an_exclusive_one() {
-        let p = pool(1);
-        let fits = |running: Job, next: u64| {
-            let mut exclusive = job("exclusive", None, 1_000_000);
-            exclusive.alone = true;
-            let s = State {
-                jobs: vec![running, exclusive],
-                ..Default::default()
-            };
-            let next = usual(job("next", None, 0), next);
-            s.room(&p, "one", &next).is_some()
-        };
-        let unknown = |ran| job("long", Some("one"), ran);
-        assert!(fits(unknown(1_200_000), 190_000));
-        assert!(!fits(unknown(1_200_000), 700_000));
-        assert!(!fits(unknown(200_000), 190_000));
-        // Past its usual length it counts like one that began then.
-        let known = |ran| usual(unknown(ran), 300_000);
-        assert!(fits(known(100_000), 190_000));
-        assert!(!fits(known(400_000), 190_000));
-        assert!(fits(known(900_000), 190_000));
     }
 }
