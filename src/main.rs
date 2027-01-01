@@ -50,6 +50,7 @@ mod run;
 mod serve;
 mod setup;
 mod store;
+mod tail;
 mod ticket;
 mod transfer;
 mod vitals;
@@ -173,6 +174,11 @@ enum Action {
         /// Only this machine
         #[arg(long)]
         machine: Option<String>,
+    },
+    /// Show the end of what failed jobs printed, where machines.toml says to keep it
+    Failed {
+        /// The id of one job. Without one, list them
+        job: Option<String>,
     },
     /// Show the paths a lane takes from the working tree, if cfleet.toml lists any
     Lane {
@@ -704,6 +710,22 @@ fn entry() -> Result<i32> {
             let mac = matches!(kind, Plan::Mac(_));
             let (Plan::Mac(t) | Plan::Run(t)) = kind;
             return run::task(&home, &pool, t, mac, true, json);
+        }
+        Action::Failed { job } => {
+            ensure!(
+                pool.failed_output_kb.is_some() || home.join("failed").is_dir(),
+                "nothing is kept of failed jobs. To change that, put failed_output_kb = 16 at the top of {}",
+                home.join("machines.toml").display()
+            );
+            let data = tail::kept(&home, job.as_deref())?;
+            match &job {
+                Some(_) if !json => {
+                    for row in data["failed"].as_array().into_iter().flatten() {
+                        println!("{}", row["output"].as_str().unwrap_or_default().trim_end())
+                    }
+                }
+                _ => output(data, json),
+            }
         }
         Action::Lane { lane, root } => {
             let (_, p) = Project::load(root.as_deref())?;

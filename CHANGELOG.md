@@ -4,6 +4,10 @@ Versions follow [semantic versioning](https://semver.org). Before 1.0, a minor v
 
 Use builds of one version on all sides. `cfleet` sends its own build to the other machines, so updating the coordinator is enough.
 
+## Unreleased
+
+- `failed_output_kb = 16` at the top of `machines.toml` keeps the last 16 KB that a failed job printed. `cfleet failed` lists them and `cfleet failed <id>` prints one. It is off by default, because output can hold secrets. Older versions refuse a `machines.toml` that has it: update first.
+
 ## 0.2.0 (2027-01-01)
 
 - A machine can have a `label` and a `description` in `machines.toml`. The API gives both, so a dashboard can show new machines without a list of its own. Older versions refuse a `machines.toml` that has them: update first.

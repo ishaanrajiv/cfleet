@@ -2789,10 +2789,12 @@ fn a_machine_whose_connection_keeps_dropping_rests() {
 fn here_reads_the_callers_terminal() {
     // A terminal with job control: a background group that reads it is stopped.
     let l = Lab::new();
+    // Keeping what failed jobs print must not take it away from the job.
+    keeping(&l, 16);
     let script = l.dir.join("ask.sh");
     fs::write(
         &script,
-        format!("'{BIN}' here -- sh -c 'read x; echo got=$x'\n"),
+        format!("'{BIN}' here -- sh -c 'read x; test -t 1 && echo got=$x'\n"),
     )
     .unwrap();
     let mut c = l.cmd(&[]);
@@ -3578,4 +3580,115 @@ fn lanes_in_a_folder_of_choice() {
         libc::kill(job.0.id() as i32, libc::SIGTERM);
     }
     assert_eq!(job.code(), 143);
+}
+
+/// As `l`, with the end of failed jobs' output kept.
+fn keeping(l: &Lab, kb: u32) {
+    let p = l.dir.join("state/machines.toml");
+    let cfg = fs::read_to_string(&p).unwrap();
+    fs::write(p, format!("failed_output_kb = {kb}\n{cfg}")).unwrap();
+}
+#[test]
+fn the_end_of_a_failed_jobs_output_is_kept_if_asked() {
+    let l = Lab::new();
+    l.worker();
+    let fail = "echo early; seq 1000; echo last words >&2; exit 3";
+    let kept = l.dir.join("state/failed");
+    assert_eq!(
+        l.cmd(&["run", "one", fail]).status().unwrap().code(),
+        Some(3)
+    );
+    assert!(!kept.exists());
+    let o = l.cmd(&["failed"]).output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("failed_output_kb = 16"));
+
+    keeping(&l, 1);
+    for on in ["local", "helper"] {
+        let o = l.cmd(&["run", on, "--on", on, fail]).output().unwrap();
+        assert_eq!(o.status.code(), Some(3));
+        // All of it still arrives, each stream on its own.
+        let out = String::from_utf8(o.stdout).unwrap();
+        assert!(out.starts_with("early\n1\n") && out.ends_with("\n1000\n"));
+        assert!(String::from_utf8_lossy(&o.stderr).contains("last words"));
+    }
+    let code = |a: &[&str]| l.cmd(a).output().unwrap().status.code();
+    assert_eq!(
+        code(&["here", "--", "sh", "-c", "echo from here; exit 4"]),
+        Some(4)
+    );
+    assert_eq!(code(&["run", "fine", "echo fine"]), Some(0));
+    assert_eq!(
+        code(&["run", "look", "--quick", "echo no; exit 5"]),
+        Some(5)
+    );
+
+    let all = l.json(&["failed"]);
+    let rows = all["failed"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{all}");
+    for (row, on) in rows.iter().zip(["local", "helper"]) {
+        assert_eq!(
+            (&row["machine"], &row["how"], &row["code"]),
+            (&on.into(), &"failed".into(), &3.into())
+        );
+        let output = row["output"].as_str().unwrap();
+        assert!(output.len() <= 1024 && output.contains("last words"));
+        assert!(output.contains("\n1000\n") && !output.contains("early"));
+    }
+    assert_eq!(rows[2]["output"], "from here\n");
+    let id = rows[2]["id"].as_str().unwrap();
+    assert_eq!(l.ok(&["failed", id]), "from here\n");
+    assert!(l.ok(&["failed"]).contains(id));
+    assert!(!l.cmd(&["failed", "other"]).status().unwrap().success());
+    for file in fs::read_dir(&kept).unwrap() {
+        let mode = file.unwrap().metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    // Only the newest stay, and none for more than two weeks.
+    let old = kept.join("old");
+    fs::write(&old, "x").unwrap();
+    fs::File::open(&old)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(15 * 86400))
+        .unwrap();
+    for n in 0..205 {
+        fs::write(kept.join(format!("more-{n}")), "x").unwrap();
+    }
+    assert_eq!(code(&["run", "again", fail]), Some(3));
+    assert!(!old.exists());
+    assert_eq!(fs::read_dir(&kept).unwrap().count(), 200);
+}
+#[test]
+fn a_job_cannot_tell_that_its_output_is_kept() {
+    let l = Lab::new();
+    keeping(&l, 16);
+    let sh = |line: &str| {
+        let mut full = Command::new("sh");
+        full.args(["-c", line]).env_clear().current_dir(&l.project);
+        for (k, v) in l.cmd(&[]).get_envs() {
+            full.env(k, v.unwrap());
+        }
+        success(full.output().unwrap())
+    };
+    // Both streams into one place: their lines keep their order.
+    let mixed = "for n in 1 2 3 4 5 6 7 8 9; do echo $n; echo $n >&2; done";
+    let wanted = (1..10).map(|n| format!("{n}\n{n}\n")).collect::<String>();
+    assert_eq!(sh(&format!("'{BIN}' here -- sh -c '{mixed}' 2>&1")), wanted);
+    sh(&format!("'{BIN}' here -- sh -c '{mixed}' >>log 2>&1"));
+    assert_eq!(fs::read_to_string(l.project.join("log")).unwrap(), wanted);
+    // A file that isn't appended to is one a program may seek in.
+    sh(&format!(
+        "'{BIN}' here -- sh -c 'test -f /dev/stdout || test -f /dev/fd/1' >plain"
+    ));
+    // A reader that leaves ends a program that writes on and on.
+    let begun = Instant::now();
+    assert_eq!(
+        sh(&format!("'{BIN}' here -- yes 2>/dev/null | head -1")),
+        "y\n"
+    );
+    // What a job leaves behind doesn't hold up its end.
+    sh(&format!(
+        "'{BIN}' here -- sh -c 'sleep 60 & echo done; exit 3' || test $? = 3"
+    ));
+    assert!(begun.elapsed() < Duration::from_secs(20));
 }

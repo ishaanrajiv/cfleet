@@ -47,6 +47,8 @@ In `~/.config/cfleet/machines.toml`, under `[machine.<name>.limits]`. Run `cflee
 | "Only small things on this one" | `threads` and `slots` lower, in `[machine.<name>]` itself |
 | "It is often off" | `leaves = true` in `[machine.<name>]`: jobs start again elsewhere, so only for repeatable work |
 
+To look up later why a job failed, put `failed_output_kb = 16` at the top of the file, above the machines. It keeps the end of what failed jobs print, secrets included, so ask first.
+
 Everything else is in the reference: https://github.com/ishaanrajiv/cfleet/blob/main/docs/configuration.md
 
 ## Undo

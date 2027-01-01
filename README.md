@@ -68,6 +68,7 @@ To read the installer first, download [install.sh](install.sh). To build from so
 | See what runs and waits | `cfleet status` |
 | Have a machine for yourself | `cfleet mine <machine>`, then `--off` to give it back |
 | See what ran, and where | `cfleet ledger` |
+| See why a job failed, once you [turn it on](docs/configuration.md#failed-jobs) | `cfleet failed` |
 | Build a dashboard on it | `cfleet serve`, see [the API](docs/api.md) |
 
 Name a lane after the task. Use different lanes for jobs that should run at the same time.
