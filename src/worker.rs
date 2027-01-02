@@ -528,17 +528,15 @@ fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<Pulse>)
         && !req.here
     {
         match path.canonicalize() {
-            Ok(path) => files::hash(path.as_os_str().as_encoded_bytes()),
+            Ok(path) => files::folder_lock(base, &path)?,
             Err(e) => {
                 eprintln!("cfleet: {e}");
                 return finish(End::new(127, "spawn failed"));
             }
         }
-    } else if let Some(folder) = &req.folder {
-        // Two lanes can come to one name: a-b of project x, and b of x-a.
-        files::hash(folder.as_bytes())
     } else {
-        req.mirror.clone()
+        // Two lanes can come to one name: a-b of project x, and b of x-a.
+        files::folder_lock(base, &dir)?
     };
     let lock = fs::File::options()
         .create(true)
