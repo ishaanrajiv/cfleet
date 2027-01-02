@@ -237,7 +237,7 @@ impl<'a> Speeds<'a> {
             of.extend([(start, cores(r)), (end, -cores(r))]);
         }
         for j in live.iter().filter(|j| !j.quick) {
-            let ended = |r: &&Record| r.job.id == j.id && r.job.attempt == j.attempt;
+            let ended = |r: &&Record| r.job.id == j.id && r.job.attempt == j.starts();
             if let (Some(name), Some(start)) = (j.machine.as_deref(), j.started)
                 && !log.iter().rev().any(|r| ended(&r))
             {
@@ -599,6 +599,9 @@ mod tests {
             machine: Some("a".into()),
             started: Some(now() - 600_000),
             want: 4,
+            // It was held back once. The ledger counts the starts.
+            attempt: 2,
+            idle: 1,
             ..Default::default()
         };
         let log = [short];
@@ -608,6 +611,7 @@ mod tests {
         // Once the ledger has it, it isn't taken off twice.
         let mut ended = ran("y", "y", "a", 6., 0.);
         ended.job = long.clone();
+        ended.job.attempt = long.starts();
         let both = [log[0].clone(), ended];
         let found = of(&Speeds::learn(&both, &[long], &pool("")).outside, "a");
         assert!(found > 0.2, "{found}");

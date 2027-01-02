@@ -143,7 +143,13 @@ fn name(w: &[String]) -> String {
     match base(&first) {
         "sh" | "bash" | "zsh" => script("euxlv"),
         "node" | "ruby" | "perl" => script("w"),
-        python if python.starts_with("python") => script("uBEIOsm"),
+        python
+            if python
+                .strip_prefix("python")
+                .is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.')) =>
+        {
+            script("uBEIOsm")
+        }
         "swift" | "cargo" | "go" | "dotnet" | "xcodebuild" | "npm" | "pnpm" | "yarn" | "bun"
         | "uv" | "make" | "just" | "docker" | "gradlew" | "gradle" | "bazel" | "zig" => {
             match w[1..].iter().find(|s| verb(s)) {
@@ -327,6 +333,7 @@ mod tests {
             ("(cd x && make -j4 all)", "make all"),
             ("xcodebuild -scheme App test", "xcodebuild test"),
             ("python3 -m pytest tests", "pytest"),
+            ("python3.14 tools/a.py", "tools/a.py"),
             ("for i in 1 2; do scripts/bot $i; done", "scripts/bot"),
             ("if test -d x; then bash -eu scripts/a; fi", "scripts/a"),
             ("echo hi; true", ""),
@@ -345,6 +352,7 @@ mod tests {
             "docker login -p Secret",
             "python3 -W Secret scripts/a",
             "python3 -c Secret",
+            "./python-report Secret",
             "node -e Secret",
             "bash -o Secret scripts/a",
             "sh -s Secret",
