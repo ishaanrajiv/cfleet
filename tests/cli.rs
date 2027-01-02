@@ -1216,6 +1216,45 @@ fn activity_heartbeat_blocks_then_releases() {
     assert_eq!(job.code(), 0);
 }
 #[test]
+fn owner_activity_stops_all_of_a_job_and_moves_it() {
+    let l = Lab::new();
+    l.worker();
+    let file = l.dir.join("activity");
+    let p = l.dir.join("state/machines.toml");
+    let cfg = fs::read_to_string(&p).unwrap();
+    fs::write(
+        &p,
+        format!("{cfg}\n[machine.helper.limits]\nactivity_file={file:?}\n"),
+    )
+    .unwrap();
+    fs::write(&file, "idle\n").unwrap();
+    // A session of its own is out of reach for a signal to the group, and it
+    // keeps the job's output open.
+    let job = l.start(&[
+        "run",
+        "task",
+        "test $CFLEET_MACHINE = helper || exit 0
+perl -MPOSIX -e 'POSIX::setsid(); open F, \">$ENV{LAB}/pid\"; print F $$; close F; sleep 60' &
+until test -s $LAB/pid; do sleep .05; done; touch $LAB/running; wait",
+    ]);
+    l.until(|| l.dir.join("running").exists());
+    let pid: i32 = fs::read_to_string(l.dir.join("pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    fs::write(&file, "game\n").unwrap();
+    assert_eq!(job.code(), 0);
+    let alive = Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!alive.success(), "{pid} outlived its job");
+    let ends = l.json(&["ledger", "--ends"]);
+    assert_eq!(ends["ends"]["stopped"], 1);
+    assert_eq!(ends["ends"]["passed"], 1);
+}
+#[test]
 fn reports_and_short_forms() {
     let l = Lab::new();
     assert!(
