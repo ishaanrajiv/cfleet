@@ -11,6 +11,10 @@ Use builds of one version on all sides. `cfleet` sends its own build to the othe
 - A folder from `cfleet stage` is always a copy. Below the state directory its files were links to the kept inputs, so editing one changed what later jobs got.
 - A `skip` with `[` or `\` in it also protects what a job made there. The next run deleted it.
 - `cfleet queue --dir` and `cfleet run` wait for each other if they use the same folder.
+- A damaged line in the ledger costs only that line. After a power cut, half a line could take the next record with it, or keep `run`, `here` and even `mine` from working. Each record is now on the disk before the next step.
+- `cfleet failed` also shows the output of a job that had to wait for a machine's owner first.
+- `/api/v1/events` no longer misses a job that ended just as the ledger was shortened.
+- `ledger`, `mine` and `here` read the ledger before or after they have the queue to themselves. With a long one, all other jobs waited meanwhile.
 
 ## 0.5.0 (2027-01-02)
 

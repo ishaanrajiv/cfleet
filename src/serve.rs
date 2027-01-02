@@ -7,7 +7,7 @@ use crate::{
 };
 use std::{
     collections::VecDeque,
-    io::{BufReader, Read},
+    io::{BufReader, Read, Seek, SeekFrom},
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     process::{Child, ChildStdin, Stdio},
@@ -518,13 +518,75 @@ fn stamp(path: &Path) -> (u64, i64, i64, u64) {
         (m.ino(), m.mtime(), m.mtime_nsec(), m.len())
     })
 }
+/// Reads what is added to the ledger. It may be replaced by its later half.
+struct Follow {
+    path: PathBuf,
+    file: Option<fs::File>,
+    read: u64,
+}
+impl Follow {
+    fn new(path: PathBuf) -> Self {
+        let file = fs::File::open(&path).ok();
+        let read = file
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .map_or(0, |m| m.len());
+        Self { path, file, read }
+    }
+    /// The whole lines since the last time.
+    fn rest(&mut self) -> Result<Vec<u8>> {
+        let Some(file) = &mut self.file else {
+            return Ok(vec![]);
+        };
+        file.seek(SeekFrom::Start(self.read))?;
+        let mut new = vec![];
+        file.read_to_end(&mut new)?;
+        // The last line may still be on its way.
+        new.truncate(new.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
+        self.read += new.len() as u64;
+        Ok(new)
+    }
+    fn lines(&mut self) -> Result<Vec<u8>> {
+        let mut new = self.rest()?;
+        let here = |f: &fs::File| f.metadata().map(|m| (m.dev(), m.ino())).ok();
+        let there = self.path.metadata().map(|m| (m.dev(), m.ino())).ok();
+        if there.is_some() && self.file.as_ref().and_then(here) != there {
+            // The old file is still open. All that was ever in it has been
+            // read, and its last line is in the new one.
+            new.extend(self.rest()?);
+            let last = self.last()?;
+            self.file = Some(fs::File::open(&self.path)?);
+            self.read = 0;
+            let all = self.rest()?;
+            let seen = last.and_then(|last| {
+                let at = all.windows(last.len()).rposition(|w| w == last)?;
+                Some(at + last.len())
+            });
+            new.extend(&all[seen.unwrap_or(0)..]);
+        }
+        Ok(new)
+    }
+    /// The last whole line of the file.
+    fn last(&mut self) -> Result<Option<Vec<u8>>> {
+        let Some(file) = &mut self.file else {
+            return Ok(None);
+        };
+        file.seek(SeekFrom::Start(self.read.saturating_sub(1 << 20)))?;
+        let mut end = vec![];
+        file.take(self.read.min(1 << 20)).read_to_end(&mut end)?;
+        let Some(text) = end.strip_suffix(b"\n") else {
+            return Ok(None);
+        };
+        let start = text.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        Ok(Some(end[start..].to_vec()))
+    }
+}
 fn stream(hub: &Arc<Hub>, out: &mut TcpStream, more: &str) -> Result<()> {
     out.write_all((head(200, "text/event-stream", more) + "\r\n").as_bytes())?;
     hub.lock().streams += 1;
     let _watching = Watching(hub);
     let state = hub.home.join("state.json");
-    let ledger = hub.home.join("jobs.jsonl");
-    let mut read = stamp(&ledger).3;
+    let mut ledger = Follow::new(hub.home.join("jobs.jsonl"));
     let mut last = (u64::MAX, (0, 0, 0, 0));
     let mut said = Instant::now();
     let mut first = true;
@@ -547,24 +609,12 @@ fn stream(hub: &Arc<Hub>, out: &mut TcpStream, more: &str) -> Result<()> {
             // Making the document may tidy the queue. That is no news.
             said = Instant::now();
         }
-        let size = stamp(&ledger).3;
-        if size < read {
-            read = size; // It was shortened.
-        } else if size > read {
-            use std::io::{Seek, SeekFrom};
-            let mut file = fs::File::open(&ledger)?;
-            file.seek(SeekFrom::Start(read))?;
-            let mut text = String::new();
-            file.take(size - read).read_to_string(&mut text)?;
-            // The last line may still be on its way.
-            let whole = text.rfind('\n').map_or(0, |i| i + 1);
-            read += whole as u64;
-            for r in text[..whole]
-                .lines()
-                .filter_map(|l| serde_json::from_str(l).ok())
-            {
-                write!(out, "event: job_ended\ndata: {}\n\n", api::ended(&r))?;
-            }
+        for r in ledger
+            .lines()?
+            .split(|b| *b == b'\n')
+            .filter_map(|l| serde_json::from_slice(l).ok())
+        {
+            write!(out, "event: job_ended\ndata: {}\n\n", api::ended(&r))?;
         }
         if said.elapsed() > Duration::from_secs(15) {
             out.write_all(b": still here\n\n")?;
@@ -742,4 +792,39 @@ pub fn run(home: &Path, pool: Pool, opts: Serve, json: bool) -> Result<i32> {
     }
     hub.changed.notify_all();
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_shortened_ledger_loses_and_repeats_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs.jsonl");
+        let add = |text: &str| {
+            let mut f = fs::File::options();
+            let mut f = f.create(true).append(true).open(&path).unwrap();
+            f.write_all(text.as_bytes()).unwrap();
+        };
+        let replace = |text: &str| {
+            fs::write(dir.path().join("new"), text).unwrap();
+            fs::rename(dir.path().join("new"), &path).unwrap();
+        };
+        let mut follow = Follow::new(path.clone());
+        let mut next = || String::from_utf8(follow.lines().unwrap()).unwrap();
+        assert_eq!(next(), "");
+        add("1\n2\n");
+        assert_eq!(next(), "1\n2\n");
+        // Each record is added first, and then the file may be shortened.
+        add("3\n4\n5\n");
+        replace("4\n5\n");
+        assert_eq!(next(), "3\n4\n5\n");
+        add("6\n7\n8\n");
+        replace("7\n8\n9\n");
+        assert_eq!(next(), "6\n7\n8\n9\n");
+        add("half");
+        assert_eq!(next(), "");
+        add("\n");
+        assert_eq!(next(), "half\n");
+    }
 }

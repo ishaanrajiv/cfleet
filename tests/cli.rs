@@ -1217,6 +1217,45 @@ fn activity_heartbeat_blocks_then_releases() {
     assert_eq!(job.code(), 0);
 }
 #[test]
+fn output_of_a_job_that_was_held_first_is_kept() {
+    let l = Lab::new();
+    keeping(&l, 1);
+    let p = l.dir.join("state/machines.toml");
+    let file = l.dir.join("activity");
+    let old = fs::read_to_string(&p).unwrap();
+    fs::write(&p, format!("{old}\nlimits={{activity_file={file:?}}}\n")).unwrap();
+    let job = l.start(&["run", "test", "echo what went wrong; exit 9"]);
+    l.until(|| {
+        fs::read_to_string(l.dir.join("state/state.json"))
+            .is_ok_and(|s| s.contains("\"retry_after\":{\"local\""))
+    });
+    fs::write(file, "idle\n").unwrap();
+    assert_eq!(job.code(), 9);
+    let failed = l.json(&["failed"]);
+    assert_eq!(failed["failed"][0]["output"], "what went wrong\n");
+}
+#[test]
+fn a_damaged_ledger_costs_only_the_damaged_line() {
+    use std::io::Write;
+    let l = Lab::new();
+    let ledger = l.dir.join("state/jobs.jsonl");
+    l.ok(&["run", "a", "true"]);
+    // What a power cut leaves: part of a line, cut within a character, or nothing but zeros.
+    for (n, damage) in [b"{\"id\":\"\xc3".as_slice(), b"{\"id\":\"x", &[0; 50]]
+        .into_iter()
+        .enumerate()
+    {
+        let mut f = fs::File::options().append(true).open(&ledger).unwrap();
+        f.write_all(damage).unwrap();
+        l.ok(&["here", "--", "true"]);
+        l.ok(&["run", "a", "true"]);
+        l.ok(&["mine", "local", "--now"]);
+        l.ok(&["mine", "local", "--off"]);
+        let all = l.json(&["ledger"]);
+        assert_eq!(all["attempts"], 3 + 2 * n, "{damage:?}");
+    }
+}
+#[test]
 fn owner_activity_stops_all_of_a_job_and_moves_it() {
     let l = Lab::new();
     l.worker();
