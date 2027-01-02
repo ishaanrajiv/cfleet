@@ -38,6 +38,9 @@ impl Demand {
         if others.iter().any(|o| o.alone) {
             return false;
         }
+        if self.alone && !self.quick && !others.is_empty() {
+            return false;
+        }
         if self.quick {
             return others.iter().filter(|o| o.quick).count() < 2;
         }
@@ -46,7 +49,7 @@ impl Demand {
         let mut used = 0;
         let mut cores = self.cores;
         for o in others.iter().filter(|o| !o.quick) {
-            if self.alone || (self.cuda && o.gpu || self.gpu && o.cuda) {
+            if self.cuda && o.gpu || self.gpu && o.cuda {
                 return false;
             }
             n += 1;
@@ -259,6 +262,18 @@ mod tests {
             max_jobs: Some(5),
             ..Default::default()
         };
+        let quick = Demand {
+            quick: true,
+            ..template.clone()
+        };
+        let alone = Demand {
+            alone: true,
+            ..template.clone()
+        };
+        assert!(template.fits(std::slice::from_ref(&quick), &limits, None));
+        assert!(!alone.fits(std::slice::from_ref(&quick), &limits, None));
+        assert!(!quick.fits(std::slice::from_ref(&alone), &limits, None));
+        assert!(alone.fits(&[], &limits, None));
         assert!(template.fits(&live, &limits, Some(1.)));
         assert!(!template.fits(&live, &limits, Some(3.8)));
     }

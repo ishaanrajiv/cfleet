@@ -15,19 +15,22 @@ fn wait(lease: &Lease, pool: &Pool) -> Result<Option<Job>> {
                 Ok(s.jobs[i].reserved.is_some() || s.choose(pool, &s.jobs[i]).is_some())
             })?;
         if turn {
-            if let Some(j) = lease.change(|s, i| Ok(s.admit(pool, i)))? {
+            if let Some(j) = lease.admit(pool)? {
                 return Ok(Some(j));
             }
             last = std::time::Instant::now();
         }
         if std::time::Instant::now() >= report {
+            let gone = pool.gone(lease.dir);
             let reasons = lease.observe(|s, i| {
                 let job = &s.jobs[i];
                 Ok(job
                     .eligible
                     .iter()
                     .map(|name| {
-                        let reason = if s.blocked(job, name) {
+                        let reason = if gone.contains(name) {
+                            "disabled"
+                        } else if s.blocked(job, name) {
                             "reserved by owner"
                         } else if s.dropping(name).is_some() {
                             "its connection keeps dropping"
@@ -213,6 +216,11 @@ pub fn direct(home: &Path, pool: &Pool, mut q: Direct) -> Result<i32> {
     }
     let cmd = q.command.join(" ");
     let gpu = q.gpu_alone || (!q.no_gpu && !classify::compile_only(&cmd));
+    // One argument is a command for the shell. Of several, each stays itself.
+    let line = match &q.command[..] {
+        [one] => one.clone(),
+        words => shlex::try_join(words.iter().map(String::as_str))?,
+    };
     let kind = if q.alone {
         "timing"
     } else if gpu {
@@ -242,7 +250,7 @@ pub fn direct(home: &Path, pool: &Pool, mut q: Direct) -> Result<i32> {
         owner: q.owner,
         allowed: q.allowed,
         alone: q.alone,
-        fingerprint: files::hash(cmd.as_bytes()),
+        fingerprint: files::hash(line.as_bytes()),
         ..Job::new()
     };
     let policy = limits::Policy {
@@ -266,7 +274,7 @@ pub fn direct(home: &Path, pool: &Pool, mut q: Direct) -> Result<i32> {
         pool,
         job,
         q.dir,
-        vec!["sh".into(), "-c".into(), cmd],
+        vec!["sh".into(), "-c".into(), line],
         vars,
         policy,
     )
@@ -820,12 +828,7 @@ pub fn task(
         prefix,
         mirror,
     };
-    if let Some(parent) = Lease::parent(home, pool, &mut j)? {
-        let mirrors = env::var("CFLEET_MIRRORS").unwrap_or_default();
-        ensure!(
-            !mirrors.split(':').any(|v| v == work.mirror),
-            "nested run cannot reuse an active lane"
-        );
+    if let Some(parent) = Lease::parent(home, pool, &mut j, &work.mirror)? {
         let end = work.attempt(&parent, &j, &log)?;
         return Ok(if worker::cancelled() {
             worker::cancel_code()

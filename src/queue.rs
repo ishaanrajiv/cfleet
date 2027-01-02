@@ -61,6 +61,10 @@ pub struct Job {
     pub input_bytes: u64,
     pub files: String,
     pub retry_after: Map<String, u64>,
+    /// Runs inside this one, by their id: the lanes from the outermost to the
+    /// run's own, which it has or waits for. It holds all the others.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub inner: Map<String, Vec<String>>,
 }
 impl Job {
     pub fn new() -> Self {
@@ -221,16 +225,16 @@ pub fn edit<T>(dir: &Path, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T>
     s.rows
         .retain(|_, row| at.saturating_sub(row.ended) < ROW_GAP);
     let mut dead = Vec::new();
-    for j in &s.jobs {
-        let path = live(dir, &j.id);
+    for id in s.jobs.iter().flat_map(|j| j.inner.keys().chain([&j.id])) {
+        let path = live(dir, id);
         if !path.try_exists()? {
-            dead.push(j.id.clone());
+            dead.push(id.clone());
             continue;
         }
         let file = File::open(&path)?;
         match file.try_lock() {
             Ok(()) => {
-                dead.push(j.id.clone());
+                dead.push(id.clone());
                 fs::remove_file(path)?;
             }
             Err(fs::TryLockError::WouldBlock) => (),
@@ -238,6 +242,9 @@ pub fn edit<T>(dir: &Path, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T>
         }
     }
     s.jobs.retain(|j| !dead.contains(&j.id));
+    for j in &mut s.jobs {
+        j.inner.retain(|id, _| !dead.contains(id));
+    }
     let result = f(&mut s)?;
     if before != serde_json::to_vec(&s)? || !dead.is_empty() || !p.exists() {
         save(&p, &s)?
@@ -248,21 +255,47 @@ pub struct Lease<'a> {
     pub dir: &'a Path,
     pub id: String,
     permit: Option<File>,
+    /// Of a nested run that uses a lane: its own id, and proof that it is alive.
+    inner: Option<(String, File)>,
 }
 impl<'a> Lease<'a> {
     // A nested local run shares its parent's allocation. It can read
     // cancellation state and record a result but must never release it.
-    pub fn parent(dir: &'a Path, pool: &Pool, job: &mut Job) -> Result<Option<Self>> {
+    /// `lane`: the folder of its lane.
+    pub fn parent(dir: &'a Path, pool: &Pool, job: &mut Job, lane: &str) -> Result<Option<Self>> {
         if !job.eligible.contains(&pool.local) || env::var("CFLEET_ACTIVE").as_deref() != Ok("1") {
             return Ok(None);
         }
         let Ok(key) = env::var("CFLEET_PARENT") else {
             return Ok(None);
         };
-        edit(dir, |state| {
+        let above = env::var("CFLEET_MIRRORS").unwrap_or_default();
+        let mut lanes: Vec<String> = above
+            .split(':')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        ensure!(
+            !lanes.iter().any(|l| l == lane),
+            "nested run cannot reuse an active lane"
+        );
+        lanes.push(lane.to_owned());
+        let inner = if job.quick {
+            None // It uses the lane as it is, and waits for nobody.
+        } else {
+            let file = File::create_new(live(dir, &job.id))?;
+            file.lock()?;
+            Some((job.id.clone(), file))
+        };
+        let joined = edit(dir, |state| {
+            ensure!(
+                inner.is_none() || !state.waits_for_itself(&lanes),
+                "lane {} is in use by a job that waits for this one. Both would wait forever",
+                job.lane
+            );
             let parent = state
                 .jobs
-                .iter()
+                .iter_mut()
                 .find(|p| {
                     p.machine.as_ref() == Some(&pool.local)
                         && format!("{}-{}", p.id, p.attempt) == key
@@ -280,12 +313,20 @@ impl<'a> Lease<'a> {
             job.machine = parent.machine.clone();
             job.attempt = 1;
             job.started = Some(now());
-            Ok(Some(Self {
-                dir,
-                id: parent.id.clone(),
-                permit: None,
-            }))
-        })
+            if inner.is_some() {
+                parent.inner.insert(job.id.clone(), lanes);
+            }
+            Ok(parent.id.clone())
+        });
+        if joined.is_err() && inner.is_some() {
+            let _ = fs::remove_file(live(dir, &job.id));
+        }
+        Ok(Some(Self {
+            dir,
+            id: joined?,
+            permit: None,
+            inner,
+        }))
     }
     pub fn nested(&self) -> bool {
         self.permit.is_none()
@@ -318,6 +359,20 @@ impl<'a> Lease<'a> {
             dir,
             id,
             permit: Some(file),
+            inner: None,
+        })
+    }
+    /// A place, if there is one now. A machine that was disabled or removed
+    /// since this job came gets no more of them.
+    pub fn admit(&self, pool: &Pool) -> Result<Option<Job>> {
+        let gone = pool.gone(self.dir);
+        self.change(|s, i| {
+            for name in gone {
+                if s.jobs[i].eligible.contains(&name) {
+                    s.jobs[i].retry_after.insert(name, now() + 5000);
+                }
+            }
+            Ok(s.admit(pool, i))
         })
     }
     // save() publishes complete snapshots by atomic rename. A read-only
@@ -391,6 +446,13 @@ impl<'a> Lease<'a> {
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
         if self.nested() {
+            if let Some((id, _)) = &self.inner {
+                let _ = self.change(|s, i| {
+                    s.jobs[i].inner.remove(id);
+                    Ok(())
+                });
+                let _ = fs::remove_file(live(self.dir, id));
+            }
             return;
         }
         let _ = edit(self.dir, |s| {
@@ -404,6 +466,26 @@ impl Drop for Lease<'_> {
     }
 }
 impl State {
+    /// Whether the last of these lanes is free only after the others are. A lane
+    /// that a run was started in is held until that run ends.
+    fn waits_for_itself(&self, lanes: &[String]) -> bool {
+        let (wanted, held) = lanes.split_last().unwrap();
+        let mut next = vec![wanted];
+        let mut seen = vec![];
+        while let Some(lane) = next.pop() {
+            if held.contains(lane) {
+                return true;
+            }
+            if seen.contains(&lane) {
+                continue;
+            }
+            seen.push(lane);
+            for chain in self.jobs.iter().flat_map(|j| j.inner.values()) {
+                next.extend(chain.windows(2).filter(|w| &w[0] == lane).map(|w| &w[1]));
+            }
+        }
+        false
+    }
     pub fn authorize(&self, job: &mut Job) -> Result<()> {
         let Some(reason) = &job.allowed else {
             return Ok(());
@@ -552,10 +634,24 @@ impl State {
                 .jobs
                 .iter()
                 .filter(|o| o.machine.as_deref() == Some(name));
-            if active.clone().any(|o| o.alone) || active.filter(|o| o.quick).count() >= 2 {
+            if active.clone().any(|o| o.alone) || active.clone().filter(|o| o.quick).count() >= 2 {
                 return None;
             }
-            return Some(1);
+            // Where only quick ones are left, an exclusive job has its turn next.
+            let emptied = active.clone().all(|o| o.quick)
+                && self.jobs.iter().any(|o| {
+                    o.alone
+                        && !o.quick
+                        && o.machine.is_none()
+                        && o.queued < j.queued
+                        && !self.blocked(o, name)
+                        && self.preferred(o).iter().any(|n| n == name)
+                });
+            return (!emptied).then_some(1);
+        }
+        let here = |o: &Job| o.quick && o.machine.as_deref() == Some(name);
+        if j.alone && self.jobs.iter().any(here) {
+            return None; // For 20 seconds at most
         }
         let active: Vec<_> = self
             .jobs

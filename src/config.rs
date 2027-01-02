@@ -163,6 +163,19 @@ impl Pool {
         }
         Ok(pool)
     }
+    /// Machines that the file no longer offers, for one that waits for long.
+    pub fn gone(&self, dir: &Path) -> Vec<String> {
+        // While somebody edits it, what was known goes on.
+        let Ok(new) = Self::load(dir) else {
+            return vec![];
+        };
+        let offered = |n: &String| new.machine.get(n).is_some_and(|m| m.enabled);
+        self.machine
+            .keys()
+            .filter(|n| !offered(n))
+            .cloned()
+            .collect()
+    }
     pub fn parse(raw: &str) -> Result<Self> {
         let pool: Self = toml::from_str(raw)?;
         pool.check(&pool.local)?;

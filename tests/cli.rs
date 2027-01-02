@@ -4306,3 +4306,93 @@ fn late_results_do_not_replace_those_of_a_later_job() {
     let read = |name| fs::read_to_string(l.project.join("out/a").join(name)).unwrap();
     assert_eq!((&*read("data"), &*read("log")), ("new\n", "old\n"));
 }
+#[test]
+fn an_exclusive_job_waits_for_a_look_and_then_goes_first() {
+    let l = Lab::new();
+    let look = |name: &str| {
+        let text = format!("touch $LAB/{name}; until test -e $LAB/done; do sleep .05; done");
+        l.start(&["here", "--quick", "--", "sh", "-c", &text])
+    };
+    let there = |name: &str| l.dir.join(name).exists();
+    let first = look("first");
+    l.until(|| there("first"));
+    let alone = l.start(&[
+        "here",
+        "--alone",
+        "--",
+        "sh",
+        "-c",
+        "test ! -e $LAB/second; touch $LAB/alone; sleep 1; test ! -e $LAB/second",
+    ]);
+    l.until(|| l.json(&["status"])["machines"][0]["waiting"] == 1);
+    let second = look("second");
+    thread::sleep(Duration::from_millis(900));
+    assert!(!there("alone") && !there("second"));
+    fs::write(l.dir.join("done"), "").unwrap();
+    assert_eq!([first.code(), alone.code(), second.code()], [0, 0, 0]);
+}
+#[test]
+fn a_waiting_job_does_not_go_to_a_machine_disabled_meanwhile() {
+    let l = Lab::new();
+    l.worker();
+    let on = ["--on", "helper", "--why", "test", "-t", "3"];
+    let run = |lane: &str, command: &str| {
+        let mut args = vec!["run", lane];
+        args.extend(on);
+        args.push(command);
+        l.start(&args)
+    };
+    let first = run(
+        "a",
+        "touch $LAB/first; until test -e $LAB/done; do sleep .05; done",
+    );
+    l.until(|| l.dir.join("first").exists());
+    let second = run("b", "touch $LAB/second");
+    l.until(|| l.json(&["status"])["jobs"].as_array().unwrap().len() == 2);
+    let p = l.dir.join("state/machines.toml");
+    let cfg = fs::read_to_string(&p).unwrap();
+    fs::write(
+        &p,
+        cfg.replace("ssh='fixture'", "ssh='fixture'\nenabled=false"),
+    )
+    .unwrap();
+    fs::write(l.dir.join("done"), "").unwrap();
+    assert_eq!(first.code(), 0);
+    thread::sleep(Duration::from_millis(2500));
+    assert!(!l.dir.join("second").exists());
+    fs::write(&p, cfg).unwrap();
+    assert_eq!(second.code(), 0);
+}
+#[test]
+fn nested_runs_that_would_wait_for_each_other_are_told() {
+    let l = Lab::new();
+    let run = |own: &str, other: &str| {
+        let text = format!(
+            "touch $LAB/{own}; until test -e $LAB/{other}; do sleep .05; done
+\"$TOOL\" run {other} -t 1 true 2> $LAB/{own}.said"
+        );
+        Running(
+            l.cmd(&["run", own, "-t", "2", &text])
+                .env("TOOL", BIN)
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let (a, b) = (run("a", "b"), run("b", "a"));
+    let mut codes = [a.code(), b.code()];
+    codes.sort_unstable();
+    assert_eq!(codes, [0, 1]);
+    let said = |n: &str| fs::read_to_string(l.dir.join(n)).unwrap();
+    assert!((said("a.said") + &said("b.said")).contains("forever"));
+    // Nobody waits for them any more.
+    l.ok(&["run", "a", "true"]);
+}
+#[test]
+fn queue_keeps_the_arguments_apart() {
+    let l = Lab::new();
+    let words = ["printf", "%s|", "a  b", "$HOME", "it's", "{threads}"];
+    let mut args = vec!["queue", "local", "--no-gpu", "-t", "1", "--"];
+    args.extend(words);
+    assert_eq!(l.ok(&args), "a  b|$HOME|it's|1|");
+}
