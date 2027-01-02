@@ -115,7 +115,7 @@ fn explain(host: &str, said: &str) -> Problem {
 const LOOK: &str = r#"uname -sm
 echo "cores $(getconf _NPROCESSORS_ONLN)"
 PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
-for t in rsync sha256sum shasum bash zsh cargo node go nvidia-smi; do
+for t in rsync sha256sum shasum bash zsh cargo node go nvidia-smi bun uv python3 ffmpeg blender docker; do
   if command -v $t >/dev/null 2>&1; then echo "tool $t"; fi
 done
 if [ "$(uname -s)" = Darwin ]; then
@@ -206,6 +206,12 @@ pub fn reach(host: &str) -> std::result::Result<Found, Problem> {
         ("swift", "swift"),
         ("xcode", "xcode"),
         ("nvidia-smi", "nvidia"),
+        ("bun", "bun"),
+        ("uv", "uv"),
+        ("python3", "python"),
+        ("ffmpeg", "ffmpeg"),
+        ("blender", "blender"),
+        ("docker", "docker"),
     ] {
         if have(tool) {
             found.has.push(name.into())

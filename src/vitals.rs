@@ -170,7 +170,7 @@ fn rate(old: Option<(u64, u64)>, new: Option<(u64, u64)>, secs: f64) -> (Option<
 }
 
 #[cfg(target_os = "macos")]
-fn cpu_ticks() -> Option<(u64, u64)> {
+pub fn cpu_ticks() -> Option<(u64, u64)> {
     use std::sync::{Mutex, OnceLock};
     // The kernel's counters have 32 bits, and wrap within weeks.
     static SEEN: Mutex<Option<([u32; 4], [u64; 4])>> = Mutex::new(None);
@@ -203,7 +203,7 @@ fn cpu_ticks() -> Option<(u64, u64)> {
     Some((total - sums[libc::CPU_STATE_IDLE as usize], total))
 }
 #[cfg(not(target_os = "macos"))]
-fn cpu_ticks() -> Option<(u64, u64)> {
+pub fn cpu_ticks() -> Option<(u64, u64)> {
     limits::cpu_ticks()
 }
 

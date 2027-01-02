@@ -280,6 +280,7 @@ pub fn direct_record(job: Job, end: &End) -> Record {
         peak_mb: end.peak_mb,
         cpu_ms: end.cpu_ms,
         simulators: end.simulators,
+        others: end.others,
         paused_ms: end.paused_ms,
         reading: end.reading.clone(),
         how: end.how.clone(),
@@ -450,6 +451,7 @@ impl Work<'_> {
             peak_mb: end.peak_mb,
             cpu_ms: end.cpu_ms,
             simulators: end.simulators,
+            others: end.others,
             paused_ms: end.paused_ms,
             reading: end.reading.clone(),
             how: end.how.clone(),
@@ -678,6 +680,7 @@ impl Work<'_> {
             peak_mb: end.peak_mb,
             cpu_ms: end.cpu_ms,
             simulators: end.simulators,
+            others: end.others,
             paused_ms: end.paused_ms,
             reading: end.reading.clone(),
             how: end.how.clone(),
@@ -742,13 +745,16 @@ pub fn task(
         fingerprint: files::hash(&serde_json::to_vec(&(&t.command, &project.env))?),
         ..Job::new()
     };
+    let live = edit(home, |s| Ok(s.jobs.clone()))?;
     let log = read_log(home)?;
     j.family = history::family(&t.command);
+    j.kind = project.kind(&t.command);
     j.estimates = j
         .eligible
         .iter()
         .map(|n| (n.clone(), history::estimate(&log, &j, n)))
         .collect();
+    speed::inform(&log, &live, pool, &mut j);
     j.recent = history::built(&log, &j, if mac { 1_800_000 } else { history::MEMORY });
     if let Some(last) = j.recent.clone().filter(|n| j.eligible.contains(n)) {
         if mac {

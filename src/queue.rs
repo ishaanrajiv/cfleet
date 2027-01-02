@@ -49,6 +49,9 @@ pub struct Job {
     pub fingerprint: String,
     #[serde(default)]
     pub family: String,
+    /// The kind of work, such as `cargo test`. Never more of the command.
+    #[serde(default)]
+    pub kind: String,
     #[serde(default)]
     pub estimates: Map<String, history::Estimate>,
     #[serde(default)]
@@ -70,6 +73,11 @@ impl Job {
     /// How often it really started.
     pub fn starts(&self) -> u32 {
         self.attempt.saturating_sub(self.idle)
+    }
+    /// The cores it likely keeps busy on a machine.
+    pub fn cores(&self, name: &str) -> f64 {
+        let usual = self.estimates.get(name).map_or(4., |e| e.cores);
+        usual.min(self.want as f64)
     }
     /// The threads it has on a machine, or has reserved there.
     fn holds(&self, name: &str, m: &Machine) -> u32 {
@@ -118,7 +126,7 @@ const SAME_DROP: u64 = 60_000;
 const DROP_REST: u64 = 300_000;
 const ROW: u64 = 300_000;
 const ROW_GAP: u64 = 10_000;
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Record {
     #[serde(flatten)]
     pub job: Job,
@@ -138,6 +146,9 @@ pub struct Record {
     pub cpu_ms: u64,
     #[serde(default)]
     pub simulators: Option<u32>,
+    /// The cores that everything else on the machine kept busy meanwhile.
+    #[serde(default)]
+    pub others: Option<f64>,
     #[serde(default)]
     pub reading: Option<limits::Reading>,
 }
@@ -550,12 +561,7 @@ impl State {
             return None;
         }
         let mut cores = 0.;
-        let cost = |o: &Job| {
-            o.estimates
-                .get(name)
-                .map_or(4., |e| e.cores)
-                .min(o.want as f64)
-        };
+        let cost = |o: &Job| o.cores(name);
         let time = now();
         for o in &active {
             used = used.saturating_add(o.holds(name, m));
@@ -654,9 +660,8 @@ impl State {
         let used: u32 = others.map(|o| o.holds(name, m)).sum();
         f64::from(used) / f64::from(m.threads.max(1))
     }
-    /// The first machine with room. Of those with the same order, the one that
-    /// built the lane last, or else the one with the least to do, unless something
-    /// speaks for the first.
+    /// The machine with room where the job is expected to end first, if that
+    /// one is clearly ahead. Otherwise the usual one.
     pub fn choose(&self, pool: &Pool, j: &Job) -> Option<(String, u32)> {
         let mut open: Vec<_> = self
             .preferred(j)
@@ -664,29 +669,52 @@ impl State {
             .filter(|n| Some(n) != j.machine.as_ref())
             .filter_map(|name| self.room(pool, &name, j).map(|threads| (name, threads)))
             .collect();
-        let first = &open.first()?.0;
+        let first = Some(&open.first()?.0);
         let free = self.free.as_ref().map(|(n, _)| n);
-        let wanted = [
-            j.reserved.as_ref(),
-            j.grant.as_ref(),
-            j.recent.as_ref(),
-            free,
-        ];
-        if wanted.contains(&Some(first)) {
+        if [j.reserved.as_ref(), j.grant.as_ref(), free].contains(&first) {
             return Some(open.swap_remove(0));
         }
-        let order = pool.machine[first].order;
-        let last =
-            |(n, _): &(String, u32)| Some(n) == j.recent.as_ref() && pool.machine[n].order == order;
-        if let Some(i) = open.iter().position(last) {
-            return Some(open.swap_remove(i));
-        }
-        open.into_iter()
-            .filter(|(n, _)| pool.machine[n].order == order)
-            .min_by(|(a, _), (b, _)| {
-                let load = |n: &String| self.load(n, &pool.machine[n], j);
-                load(a).total_cmp(&load(b))
+        let usual = self.usual_place(pool, j, &open);
+        let ms = |i: usize| {
+            let (name, _) = &open[i];
+            let expect = j.estimates.get(name)?.expect.as_ref()?;
+            Some(expect.ms(self.busy(name, j)))
+        };
+        let best = ms(usual).and_then(|now| {
+            (0..open.len())
+                .filter_map(|i| Some((i, ms(i)?)))
+                .filter(|(_, then)| now >= then * speed::CLEAR && now - then > speed::WORTH_MS)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+        });
+        let best = best.map_or(usual, |(i, _)| i);
+        Some(open.swap_remove(best))
+    }
+    /// The first. Of those with the same order, the one that built the lane
+    /// last, or else the one with the least to do, or that such work is yet to
+    /// be tried on.
+    fn usual_place(&self, pool: &Pool, j: &Job, open: &[(String, u32)]) -> usize {
+        let order = |i: usize| pool.machine[&open[i].0].order;
+        let even = || (0..open.len()).filter(|i| order(*i) == order(0));
+        let tried = |i: usize| j.estimates.get(&open[i].0).map_or(0, |e| e.tried);
+        let load = |i: usize| self.load(&open[i].0, &pool.machine[&open[i].0], j);
+        even()
+            .find(|i| Some(&open[*i].0) == j.recent.as_ref())
+            .or_else(|| {
+                even().min_by(|a, b| {
+                    load(*a)
+                        .total_cmp(&load(*b))
+                        .then_with(|| tried(*a).cmp(&tried(*b)))
+                })
             })
+            .unwrap_or(0)
+    }
+    /// The cores that other jobs keep busy there.
+    pub fn busy(&self, name: &str, j: &Job) -> f64 {
+        let others = self.jobs.iter().filter(|o| o.id != j.id && !o.quick);
+        others
+            .filter(|o| o.machine.as_deref() == Some(name) || o.reserved.as_deref() == Some(name))
+            .map(|o| o.cores(name))
+            .sum()
     }
     pub fn admit(&mut self, pool: &Pool, i: usize) -> Option<Job> {
         let mut job = self.jobs[i].clone();

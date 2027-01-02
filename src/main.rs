@@ -49,6 +49,9 @@ mod report;
 mod run;
 mod serve;
 mod setup;
+#[cfg(test)]
+mod simulate;
+mod speed;
 mod store;
 mod tail;
 mod ticket;
@@ -478,7 +481,13 @@ fn duration(s: &str) -> Result<u64, String> {
         .map(|n| n.ceil() as u64)
         .ok_or("use a positive delay up to 6h".into())
 }
+#[cfg(test)]
+thread_local!(static CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) });
 fn now() -> u64 {
+    #[cfg(test)]
+    if let Some(at) = CLOCK.get() {
+        return at;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

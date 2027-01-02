@@ -7,11 +7,11 @@ If `cfleet` isn't installed, or there is no `~/.config/cfleet/machines.toml` or 
 
 Otherwise use it only where the user has configured it for the project. Read the project's instructions and inspect `cfleet.toml` before sending files. Preserve the user's existing machine and resource restrictions.
 
-- Start with `cfleet where run <lane> '<command>' --json`. This predicts admission from coordinator state. Check the actual job with `cfleet status --json`.
+- Start with `cfleet where run <lane> '<command>' --json`. This predicts admission from coordinator state, and `finish` is when the job would be done on each machine, in seconds from now. Check the actual job with `cfleet status --json`.
 - Use `cfleet run <lane> '<command>'` for portable work and `cfleet mac <lane> '<command>'` for work requiring macOS. Use different lanes for independent jobs, and the same lane to go on with one: it returns to the machine that has its build when there is room. Provide `{threads}` to the build tool. Put results in `out/`.
 - Say who you are with `--who <name>`, or set `CFLEET_WHO` once, so that others see whose job it is. Use the name of the tool or session, without private details.
 - Use `cfleet here -t 2 -- <program> <args>` for an operation tied to the local directory. If the owner stops it, report the interruption and respect the reservation.
-- Keep pinning for a real constraint such as a hardware comparison. Pass both `--on` and `--why`. Do not pass a machine choice down to every contributor when a project preference would suffice.
+- `cfleet` learns which machine is fastest for each kind of work and goes by that, so don't pin to a machine because it is fast. Keep pinning for a real constraint such as a hardware comparison. Pass both `--on` and `--why`. Do not pass a machine choice down to every contributor when a project preference would suffice.
 - With explicit user instruction, reserve a machine using `mine` or set a project preference with `avoid`. Choose a duration matching the request. Check the affected jobs and notify the user about work that cannot restart elsewhere. Use `free` only when the owner says the machine is available.
 - If results cannot be fetched, inspect `cfleet ledger --jobs --ends --json` and retry with `cfleet fetch <lane>` before considering another run. Check the recorded outcome even when the command returned a familiar exit code.
 - When a job failed and its output is gone, try `cfleet failed` and `cfleet failed <id>`. They show the end of it if the user has turned that on. Don't turn it on unasked, and don't pass the output on without checking it for secrets.

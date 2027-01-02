@@ -24,3 +24,13 @@ What to expect from the design:
 - A job that changes something outside its folder may do so twice if the connection is lost at the wrong moment. Use it for repeatable work.
 - Thread budgets are kept by the queue. A job that ignores its number can use more, except on Linux with `systemd_scope`.
 - Everything runs with your account's rights. See [SECURITY.md](../SECURITY.md).
+
+## Simulated days of work
+
+`src/simulate.rs` runs the queue's own placement on a made-up clock, with machines that aren't there: two alike, one much faster, each fast at one kind, one with the wrong `order`, one that is new, one that slows down. Jobs slow each other down and empty lanes cost time, as in practice. Each setup runs once by `order` and load and once by speed. To see both times:
+
+```sh
+cargo test --bin cfleet simulate -- --nocapture
+```
+
+Change the placement or what `src/speed.rs` learns only with these at hand, and add a setup for a case they miss.

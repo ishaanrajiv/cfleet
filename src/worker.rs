@@ -62,6 +62,9 @@ pub struct End {
     /// How many simulators `cpu_ms` includes. Absent: nobody looked for any.
     #[serde(default)]
     pub simulators: Option<u32>,
+    /// The cores that everything else on the machine kept busy meanwhile.
+    #[serde(default)]
+    pub others: Option<f64>,
     #[serde(default)]
     pub reading: Option<limits::Reading>,
     pub code: i32,
@@ -74,6 +77,7 @@ impl End {
             cpu_ms: 0,
             paused_ms: 0,
             simulators: None,
+            others: None,
             reading: None,
             code,
             how: how.into(),
@@ -317,6 +321,7 @@ pub fn execute(
             None
         };
     let began = Instant::now();
+    let ticks = vitals::cpu_ticks();
     let limit = req.policy.limit.map(Duration::from_secs);
     let leader = child.id() as i32;
     let mark = permit.and_then(|_| vitals::Mark::new(base, &req.key, leader));
@@ -413,6 +418,7 @@ pub fn execute(
         }
         thread::sleep(Duration::from_millis(80));
     };
+    let ran = began.elapsed();
     if let Some(c) = &mut awake {
         let _ = c.kill();
         let _ = c.wait();
@@ -453,6 +459,13 @@ pub fn execute(
         let (n, cpu_ms) = simulators.total();
         end.simulators = Some(n);
         end.cpu_ms += cpu_ms;
+        end.others = ticks.zip(vitals::cpu_ticks()).and_then(|(a, b)| {
+            let cores = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as f64;
+            let share =
+                b.0.checked_sub(a.0)? as f64 / b.1.checked_sub(a.1).filter(|t| *t > 0)? as f64;
+            let own = end.cpu_ms as f64 / ran.as_millis().max(1) as f64;
+            Some((cores * share - own).max(0.))
+        });
     }
     Ok(end)
 }
