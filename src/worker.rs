@@ -51,6 +51,9 @@ pub struct Request {
     pub argv: Vec<String>,
     pub env: Map<String, String>,
     pub all: bool,
+    /// The folder locks of the jobs around this one, where it runs on the same machine.
+    #[serde(default)]
+    pub held: String,
 }
 #[derive(Serialize, Deserialize)]
 pub struct End {
@@ -160,6 +163,8 @@ pub fn execute(
     here: bool,
     base: &Path,
     permit: Option<&capacity::Permit>,
+    // The lock of the folder that it holds, if it does
+    held: Option<&str>,
     mut poll: impl FnMut() -> Result<Pulse>,
 ) -> Result<End> {
     use limits::Decision;
@@ -273,6 +278,13 @@ pub fn execute(
     cmd.env("CFLEET_PARENT", parent)
         .env(process::MARK, format!("{above}:{}", req.key))
         .env("CFLEET_MIRRORS", format!("{mirrors}:{}", req.mirror));
+    cmd.env(
+        "CFLEET_HELD",
+        match held {
+            Some(lock) => format!("{}:{lock}", req.held),
+            None => req.held.clone(),
+        },
+    );
     if !req.policy.normal && (req.policy.present(&monitor.reading) || here) {
         // Only lower the priority of this child.
         unsafe {
@@ -378,19 +390,20 @@ pub fn execute(
             // Keep the group leader unreaped through both signals to prevent PID reuse.
             // List first: once the leader is gone, a child in a session of its
             // own can no longer be traced back to it.
-            let ours = process::signal_all(leader, key, &[libc::SIGCONT, libc::SIGTERM]);
+            let mut ours = process::signal_all(leader, key, &[libc::SIGCONT, libc::SIGTERM]);
+            ours.remove(&leader);
             let grace = Instant::now();
             // Each of them gets the time to save, also after the shell has gone.
-            let others = |p: &i32| *p != leader && unsafe { libc::kill(*p, 0) } == 0;
-            while grace.elapsed() < Duration::from_secs(3)
-                && (!lifetime::exited(child.id())? || ours.iter().any(others))
-            {
+            while grace.elapsed() < Duration::from_secs(3) {
+                // The number of one that is gone may soon be somebody else's.
+                ours.retain(|p| unsafe { libc::kill(*p, 0) } == 0);
+                if ours.is_empty() && lifetime::exited(child.id())? {
+                    break;
+                }
                 thread::sleep(Duration::from_millis(40));
             }
-            process::signal(
-                &ours.into_iter().filter(|p| *p != leader).collect(),
-                &[libc::SIGKILL],
-            );
+            ours.retain(|p| unsafe { libc::kill(*p, 0) } == 0);
+            process::signal(&ours, &[libc::SIGKILL]);
             drop(guard);
             let (_, used) = lifetime::collect(child.id())?;
             let pulse = check?;
@@ -495,8 +508,21 @@ fn output_versions(out: &Path) -> Result<Versions> {
     }
     Ok(files)
 }
-/// Sets aside what the command wrote to `out`.
+/// Sets aside what the command wrote to `out`, all of it or nothing.
 fn collect(out: &Path, before: &Versions, to: &Path) -> Result<()> {
+    let part = to.with_extension("part");
+    let done = copy_new(out, before, &part).and_then(|()| {
+        if part.exists() {
+            fs::rename(&part, to)?
+        }
+        Ok(())
+    });
+    if done.is_err() {
+        let _ = fs::remove_dir_all(part);
+    }
+    done
+}
+fn copy_new(out: &Path, before: &Versions, to: &Path) -> Result<()> {
     for (rel, version) in output_versions(out)? {
         if before.get(&rel) == Some(&version) {
             continue;
@@ -562,7 +588,8 @@ fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<Pulse>)
     let lock = fs::File::options()
         .create(true)
         .append(true)
-        .open(lock_dir.join(lock_name))?;
+        .open(lock_dir.join(&lock_name))?;
+    let held = (!req.policy.quick).then_some(lock_name.as_str());
     if !req.policy.quick {
         loop {
             match lock.try_lock() {
@@ -579,7 +606,7 @@ fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<Pulse>)
         }
     }
     if let Some(path) = &req.direct {
-        let end = execute(req, path, req.here, account, permit.as_ref(), poll)?;
+        let end = execute(req, path, req.here, account, permit.as_ref(), held, poll)?;
         return finish(end);
     }
     if !req.policy.quick {
@@ -611,7 +638,7 @@ fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<Pulse>)
         if req.folder.is_some() {
             mkdir(&dir)?;
         }
-        let end = execute(req, &dir, false, account, permit.as_ref(), poll)?;
+        let end = execute(req, &dir, false, account, permit.as_ref(), held, poll)?;
         return finish(end);
     }
     let out = dir.join("out");
@@ -622,7 +649,7 @@ fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<Pulse>)
     } else {
         output_versions(&out)?
     };
-    let mut end = execute(req, &dir, false, account, permit.as_ref(), poll)?;
+    let mut end = execute(req, &dir, false, account, permit.as_ref(), held, poll)?;
     // What is there may be from an earlier job, if this one never began.
     let ran = !matches!(
         end.how.as_str(),
@@ -633,7 +660,7 @@ fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<Pulse>)
         && let Err(e) = collect(&out, &before, &result.join("out"))
     {
         eprintln!(
-            "cfleet: not all results could be collected. They are still in the lane's out/ on {}: {e:#}",
+            "cfleet: {} could not collect the results: {e:#}. They stay in the lane's out/ there. Another run in the lane with --fetch all brings them",
             req.machine
         );
         end.how = "not fetched".into();

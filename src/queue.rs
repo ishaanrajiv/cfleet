@@ -251,6 +251,29 @@ pub fn edit<T>(dir: &Path, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T>
     }
     Ok(result)
 }
+fn listed(name: &str) -> Vec<String> {
+    let text = env::var(name).unwrap_or_default();
+    let parts = text.split(':').filter(|s| !s.is_empty());
+    parts.map(str::to_owned).collect()
+}
+/// The folder locks of the jobs that this process runs in. None if they have
+/// ended: a server that a job started keeps its environment.
+pub fn held(dir: &Path) -> Vec<String> {
+    let Ok(key) = env::var("CFLEET_PARENT") else {
+        return vec![];
+    };
+    let state = fs::read(dir.join("state.json")).ok();
+    let state = state.and_then(|b| serde_json::from_slice::<State>(&b).ok());
+    let runs = |s: State| {
+        let mut jobs = s.jobs.iter();
+        jobs.any(|j| format!("{}-{}", j.id, j.attempt) == key)
+    };
+    if state.is_some_and(runs) {
+        listed("CFLEET_HELD")
+    } else {
+        vec![]
+    }
+}
 pub struct Lease<'a> {
     pub dir: &'a Path,
     pub id: String,
@@ -261,25 +284,30 @@ pub struct Lease<'a> {
 impl<'a> Lease<'a> {
     // A nested local run shares its parent's allocation. It can read
     // cancellation state and record a result but must never release it.
-    /// `lane`: the folder of its lane.
-    pub fn parent(dir: &'a Path, pool: &Pool, job: &mut Job, lane: &str) -> Result<Option<Self>> {
+    /// `mirror` and `folder`: its lane here, by name and by place.
+    pub fn parent(
+        dir: &'a Path,
+        pool: &Pool,
+        job: &mut Job,
+        mirror: &str,
+        folder: &Path,
+    ) -> Result<Option<Self>> {
         if !job.eligible.contains(&pool.local) || env::var("CFLEET_ACTIVE").as_deref() != Ok("1") {
             return Ok(None);
         }
         let Ok(key) = env::var("CFLEET_PARENT") else {
             return Ok(None);
         };
-        let above = env::var("CFLEET_MIRRORS").unwrap_or_default();
-        let mut lanes: Vec<String> = above
-            .split(':')
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
+        // Locks, as two names can be one folder, and a quick run holds none.
+        mkdir(folder.parent().context("no folder for lanes")?)?;
+        let lock = files::folder_lock(dir, folder)?;
+        let mut lanes = listed("CFLEET_HELD");
         ensure!(
-            !lanes.iter().any(|l| l == lane),
+            job.quick
+                || !lanes.contains(&lock) && !listed("CFLEET_MIRRORS").iter().any(|m| m == mirror),
             "nested run cannot reuse an active lane"
         );
-        lanes.push(lane.to_owned());
+        lanes.push(lock);
         let inner = if job.quick {
             None // It uses the lane as it is, and waits for nobody.
         } else {
@@ -347,6 +375,10 @@ impl<'a> Lease<'a> {
         let joined = edit(dir, |s| {
             let mut job = job;
             job.estimates = estimates?;
+            ensure!(
+                !job.inner.values().any(|lanes| s.waits_for_itself(lanes)),
+                "the folder is in use by a job that waits for this one. Both would wait forever"
+            );
             s.authorize(&mut job)?;
             s.jobs.push(job);
             Ok(())
@@ -365,9 +397,9 @@ impl<'a> Lease<'a> {
     /// A place, if there is one now. A machine that was disabled or removed
     /// since this job came gets no more of them.
     pub fn admit(&self, pool: &Pool) -> Result<Option<Job>> {
-        let gone = pool.gone(self.dir);
         self.change(|s, i| {
-            for name in gone {
+            // In here, or the answer could be old by the time of the turn.
+            for name in pool.gone(self.dir) {
                 if s.jobs[i].eligible.contains(&name) {
                     s.jobs[i].retry_after.insert(name, now() + 5000);
                 }
@@ -404,6 +436,7 @@ impl<'a> Lease<'a> {
     pub fn record(&self, mut r: Record) -> Result<()> {
         r.job.attempt = r.job.starts();
         r.job.idle = 0;
+        r.job.inner.clear();
         // Logging must not wait on a busy admission mutex. Never leave a
         // partial record visible when compacting an oversized ledger.
         let writer = File::options()
@@ -437,7 +470,9 @@ impl<'a> Lease<'a> {
             if let Some(n) = tail.iter().position(|b| *b == b'\n') {
                 let mut tmp = tempfile::NamedTempFile::new_in(self.dir)?;
                 tmp.write_all(&tail[n + 1..])?;
+                tmp.as_file().sync_data()?;
                 tmp.persist(path)?;
+                File::open(self.dir)?.sync_all()?;
             }
         }
         Ok(())

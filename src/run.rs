@@ -333,6 +333,20 @@ fn direct_job(
     } else {
         None
     };
+    // It waits for the folder's lock, which a job around it may have.
+    let here = pool.machine[&job.eligible[0]].ssh.is_none();
+    let held = if here { queue::held(home) } else { vec![] };
+    // A link may lead elsewhere by the time the job starts.
+    let path = match path.canonicalize() {
+        Ok(real) if here && !job.here => real,
+        _ => path,
+    };
+    if here && !job.here && !job.quick && !held.is_empty() && path.is_dir() {
+        let mut lanes = held.clone();
+        lanes.push(files::folder_lock(home, &path)?);
+        job.inner.insert(job.id.clone(), lanes);
+    }
+    let held: String = held.iter().map(|l| format!(":{l}")).collect();
     let lease = Lease::join(home, job)?;
     while let Some(job) = wait(&lease, pool)? {
         let name = job.machine.as_ref().unwrap();
@@ -381,6 +395,7 @@ fn direct_job(
             key: key.clone(),
             mirror,
             all: false,
+            held: held.clone(),
         };
         let mut handoff = handoff::Handoff::default();
         let tail = tail::Tail::new(pool);
@@ -442,6 +457,7 @@ struct Work<'a> {
     home: &'a Path,
     pool: &'a Pool,
     root: &'a Path,
+    root_id: Option<String>,
     stage: &'a Path,
     task: &'a Task,
     env: Map<String, String>,
@@ -564,6 +580,11 @@ impl Work<'_> {
             threads: j.threads,
             env: self.env.clone(),
             all: self.task.fetch.is_some(),
+            held: if lease.nested() {
+                env::var("CFLEET_HELD").unwrap_or_default()
+            } else {
+                String::new()
+            },
             argv: vec![
                 self.task
                     .command
@@ -612,6 +633,7 @@ impl Work<'_> {
                     machine: name.clone(),
                     started: start,
                     root: Some(self.root.to_owned()),
+                    root_id: self.root_id.clone(),
                 };
                 let _claim = receipt.hold(self.home)?;
                 if !j.quick {
@@ -625,7 +647,13 @@ impl Work<'_> {
                 let before = now();
                 let mut result = None;
                 for i in 0..3 {
-                    match receipt.get(self.home, self.pool, self.root, false) {
+                    match receipt.get(
+                        self.home,
+                        self.pool,
+                        self.root,
+                        receipt.root_id.as_deref(),
+                        false,
+                    ) {
                         Ok(end) => {
                             result = Some(end);
                             break;
@@ -646,6 +674,7 @@ impl Work<'_> {
                     fault(&format!("{e}"))
                 }
                 fetched = now().saturating_sub(before);
+                let fetched_none = result.is_none();
                 let end = result.unwrap_or_else(|| {
                     let code = done.unwrap_or(255);
                     // A failure of the file channel says nothing about whether
@@ -668,7 +697,7 @@ impl Work<'_> {
                     // An unacknowledged attempt may be replayed. Never mix
                     // its output into the replacement via a later fetch.
                     receipt.abandon(self.home)?;
-                } else if end.how == "not fetched" {
+                } else if fetched_none && end.how == "not fetched" {
                     eprintln!("cfleet: retry with cfleet fetch {}", j.lane);
                 }
                 end
@@ -820,6 +849,7 @@ pub fn task(
     let work = Work {
         home,
         pool,
+        root_id: files::identity(&root),
         root: &root,
         stage: &stage,
         task: &t,
@@ -828,7 +858,13 @@ pub fn task(
         prefix,
         mirror,
     };
-    if let Some(parent) = Lease::parent(home, pool, &mut j, &work.mirror)? {
+    let folder = match &pool.machine[&pool.local].mirrors {
+        Some(m) => PathBuf::from(env::var_os("HOME").context("no HOME")?)
+            .join(m)
+            .join(format!("{}-{}", j.project, j.lane)),
+        None => home.join("mirrors").join(&work.mirror),
+    };
+    if let Some(parent) = Lease::parent(home, pool, &mut j, &work.mirror, &folder)? {
         let end = work.attempt(&parent, &j, &log)?;
         return Ok(if worker::cancelled() {
             worker::cancel_code()

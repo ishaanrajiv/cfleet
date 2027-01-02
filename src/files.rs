@@ -495,12 +495,19 @@ pub struct Receipt {
     /// The checkout that asked. Older receipts don't say.
     #[serde(default)]
     pub root: Option<PathBuf>,
+    /// Which folder that was. Another one can have its name by now.
+    #[serde(default)]
+    pub root_id: Option<String>,
 }
 impl Receipt {
     /// The other checkout these results are for, unless that one is gone.
     fn elsewhere(&self, root: &Path) -> Option<&Path> {
         let asked = self.root.as_deref()?;
-        (asked != root && asked.is_dir()).then_some(asked)
+        let same = |dir: &Path| self.root_id.is_none() || self.root_id == identity(dir);
+        if self.root_id.is_some() && same(root) {
+            return None; // It was moved here.
+        }
+        (asked != root && asked.is_dir() && same(asked)).then_some(asked)
     }
     /// How it ended, as the machine noted. None: nothing is noted there.
     pub fn outcome(&self, home: &Path, machine: &Machine) -> Result<Option<worker::End>> {
@@ -541,10 +548,27 @@ impl Receipt {
     pub fn path(&self, home: &Path) -> PathBuf {
         home.join("pending").join(&self.key)
     }
-    /// Only for the one that holds it. `late`: nobody waited for them, so what a
-    /// later job has returned since stays.
-    pub fn get(&self, home: &Path, pool: &Pool, root: &Path, late: bool) -> Result<worker::End> {
+    fn same(&self, root: &Path, id: Option<&str>) -> Result<()> {
+        ensure!(
+            id.is_none() || id == identity(root).as_deref(),
+            "{} was moved or replaced meanwhile. The results wait for `cfleet fetch {}`",
+            root.display(),
+            self.lane
+        );
+        Ok(())
+    }
+    /// Only for the one that holds it. `id`: the folder that `root` has to be still.
+    /// `late`: nobody waited for them, so what a later job has returned since stays.
+    pub fn get(
+        &self,
+        home: &Path,
+        pool: &Pool,
+        root: &Path,
+        id: Option<&str>,
+        late: bool,
+    ) -> Result<worker::End> {
         valid(&self.key)?;
+        self.same(root, id)?;
         let m = pool
             .machine
             .get(&self.machine)
@@ -565,9 +589,16 @@ impl Receipt {
         let out = base.join("out");
         if out.is_dir() {
             valid(&self.lane)?;
-            ensure!(!root.join("out").is_symlink(), "refusing linked out/");
             let dest = root.join("out").join(&self.lane);
-            ensure!(!dest.is_symlink(), "refusing symlinked output directory");
+            let unlinked = |rel: &Path| {
+                ensure!(!root.join("out").is_symlink(), "refusing linked out/");
+                ensure!(!dest.is_symlink(), "refusing symlinked output directory");
+                for parent in rel.ancestors() {
+                    ensure!(!dest.join(parent).is_symlink(), "linked result destination")
+                }
+                Ok(())
+            };
+            unlinked(Path::new(""))?;
             mkdir(&dest)?;
             let managed = home
                 .join("returned")
@@ -578,14 +609,22 @@ impl Receipt {
                 .create(true)
                 .open(managed.join("mutex"))?;
             lock.lock()?;
-            for rel in tree(&out)?.keys() {
+            // First all of them beside their places, then each into its place. What
+            // can go wrong mostly does before the first is replaced.
+            let mut ready = vec![];
+            let results = tree(&out)?;
+            for rel in results.keys() {
                 let marker = managed.join(hash(rel.as_os_str().as_encoded_bytes()));
                 let file = dest.join(rel);
-                for parent in rel.ancestors() {
-                    ensure!(!dest.join(parent).is_symlink(), "linked result destination")
-                }
+                unlinked(rel)?;
                 let src = out.join(rel);
                 ensure!(!src.is_symlink(), "linked result");
+                mkdir(file.parent().unwrap())?;
+                let tmp = tempfile::NamedTempFile::new_in(file.parent().unwrap())?;
+                fs::copy(&src, tmp.path())?;
+                let tmp = tmp.into_temp_path(); // There can be more than may be open.
+                let version = digest(&tmp)?;
+                let seen = version_of(&file);
                 let newer = file.try_exists()?
                     && file
                         .metadata()?
@@ -602,17 +641,21 @@ impl Receipt {
                         if late && from.parse().is_ok_and(|t: u64| t > self.started) {
                             continue;
                         }
-                    } else if current != digest(&src)? {
-                        bail!(
-                            "newer local output {}; move it aside before fetching",
-                            file.display()
-                        );
+                    } else if current != version {
+                        return Err(edited(&file));
                     }
                 }
-                mkdir(file.parent().unwrap())?;
-                let tmp = tempfile::NamedTempFile::new_in(file.parent().unwrap())?;
-                fs::copy(src, tmp.path())?;
-                let version = digest(tmp.path())?;
+                ready.push((tmp, version, rel, seen, marker));
+            }
+            // They are in the folder that has the name now. Should another take
+            // the name after this, they are no longer found under it.
+            self.same(root, id)?;
+            for (tmp, version, rel, seen, marker) in ready {
+                unlinked(rel)?;
+                let file = dest.join(rel);
+                if version_of(&file) != seen {
+                    return Err(edited(&file));
+                }
                 tmp.persist(file)?;
                 fs::write(marker, format!("{version}\n{}", self.started))?;
             }
@@ -628,10 +671,24 @@ impl Receipt {
         Ok(end)
     }
 }
+fn edited(file: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "newer local output {}; move it aside before fetching",
+        file.display()
+    )
+}
+/// Changes with every edit, also one that puts another file in its place. Not
+/// with the number of its names: another result can be a hard link to it.
+fn version_of(file: &Path) -> Option<(u64, u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = file.symlink_metadata().ok()?;
+    Some((m.ino(), m.size(), m.mtime(), m.mtime_nsec()))
+}
 pub fn fetch(home: &Path, pool: &Pool, root: &Path, project: &str, lane: &str) -> Result<()> {
     valid(lane)?;
     let dir = home.join("pending");
     mkdir(&dir)?;
+    let id = identity(root);
     let mut n = 0;
     let mut others = vec![];
     let mut found = vec![];
@@ -645,10 +702,16 @@ pub fn fetch(home: &Path, pool: &Pool, root: &Path, project: &str, lane: &str) -
         {
             continue;
         }
-        let Ok(file) = fs::File::open(path) else {
+        let Ok(file) = fs::File::open(&path) else {
             continue; // Its job just ended
         };
-        let r: Receipt = serde_json::from_reader(file)?;
+        let r: Receipt = match serde_json::from_reader(file) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("cfleet: {} is damaged ({e})", path.display());
+                continue;
+            }
+        };
         if r.project == project && r.lane == lane {
             if let Some(other) = r.elsewhere(root) {
                 others.push(other.display().to_string());
@@ -659,6 +722,7 @@ pub fn fetch(home: &Path, pool: &Pool, root: &Path, project: &str, lane: &str) -
     }
     found.sort_by_key(|r| r.started);
     let mut unfinished = vec![];
+    let mut failed = vec![];
     for r in found {
         let Ok(claim) = fs::File::open(r.path(home)) else {
             continue; // Collected just now
@@ -670,11 +734,24 @@ pub fn fetch(home: &Path, pool: &Pool, root: &Path, project: &str, lane: &str) -
         if !r.path(home).exists() {
             continue;
         }
-        let machine = pool
-            .machine
-            .get(&r.machine)
-            .context("missing result host")?;
-        if r.outcome(home, machine)?.is_none() {
+        // One that can't be had keeps none of the others.
+        let known = pool.machine.get(&r.machine);
+        let end = known
+            .context("the machine is no longer in machines.toml")
+            .and_then(|m| r.outcome(home, m))
+            .and_then(|end| {
+                end.is_some()
+                    .then(|| r.get(home, pool, root, id.as_deref(), true))
+                    .transpose()
+            });
+        let end = match end {
+            Ok(end) => end,
+            Err(e) => {
+                failed.push(format!("{}: {e:#}", r.key));
+                continue;
+            }
+        };
+        let Some(end) = end else {
             // Its caller is gone. The machine ends the job soon after that, and
             // may still be busy with it.
             if now().saturating_sub(r.started) > 86_400_000 {
@@ -682,14 +759,14 @@ pub fn fetch(home: &Path, pool: &Pool, root: &Path, project: &str, lane: &str) -
             }
             unfinished.push(format!("{}: no result on {}", r.key, r.machine));
             continue;
-        }
-        let end = r.get(home, pool, root, true)?;
+        };
         println!("{}: {} ({})", r.key, end.how, end.code);
         n += 1;
     }
     for line in &unfinished {
         eprintln!("cfleet: {line}")
     }
+    ensure!(failed.is_empty(), "{}", failed.join("\n"));
     others.sort_unstable();
     others.dedup();
     ensure!(
@@ -761,6 +838,25 @@ fn protect(path: &str, wild: bool, below: bool) -> String {
     }
     rule
 }
+/// The paths in a folder that `skip` names.
+fn matching(dir: &Path, skip: &str) -> Vec<String> {
+    let mut found = vec![String::new()];
+    for want in skip.split('/') {
+        let mut next = vec![];
+        for path in &found {
+            for e in fs::read_dir(dir.join(path)).into_iter().flatten().flatten() {
+                if let Ok(name) = e.file_name().into_string()
+                    && wild(want.as_bytes(), name.as_bytes())
+                {
+                    let sep = if path.is_empty() { "" } else { "/" };
+                    next.push(format!("{path}{sep}{name}"));
+                }
+            }
+        }
+        found = next;
+    }
+    found
+}
 /// Makes the mirror match the inputs. `keep`: paths of the project that are never
 /// sent, so what the machine has there is its own.
 pub fn apply(from: &Path, to: &Path, seed: Option<&str>, keep: &[String]) -> Result<()> {
@@ -784,12 +880,32 @@ pub fn apply(from: &Path, to: &Path, seed: Option<&str>, keep: &[String]) -> Res
             c.arg(protect(&rel, false, true));
         }
     }
+    let mut room = 100_000; // A command line holds only so much.
     for path in keep.iter().map(|s| s.trim_matches('/')) {
         if path.is_empty() {
             continue;
         }
         c.arg(protect(path, true, false))
             .arg(protect(path, true, true));
+        // For rsync `?` is one byte.
+        if path.contains('?') {
+            let mut names = matching(to, path);
+            names.retain(|n| !n.is_ascii());
+            let size: usize = names.iter().map(|n| n.len() + 20).sum();
+            if size <= room {
+                room -= size;
+            } else {
+                // Rather keep too much.
+                names.clear();
+                let path = path.replace('?', "*");
+                c.arg(protect(&path, true, false))
+                    .arg(protect(&path, true, true));
+            }
+            for name in names {
+                c.arg(protect(&name, false, false))
+                    .arg(protect(&name, false, true));
+            }
+        }
     }
     if let Some(s) = seed {
         safe_folder(s)?;
@@ -842,6 +958,16 @@ pub fn sweep_scratch(home: &Path) {
         let name = e.file_name();
         let name = name.to_string_lossy();
         // A new folder isn't locked for a moment.
+        // Of a caller that was killed before it was in the queue.
+        if name.starts_with("live-") {
+            if older(&e, 600)
+                && let Ok(lock) = fs::File::open(e.path())
+                && lock.try_lock().is_ok()
+            {
+                let _ = fs::remove_file(e.path());
+            }
+            continue;
+        }
         let least = if name.starts_with(SCRATCH) {
             60
         } else if name.starts_with(".tmp") {
@@ -889,7 +1015,7 @@ fn on_disk(m: &fs::Metadata) -> u64 {
 
 /// What tells this folder from another that has its name later. None where the
 /// file system doesn't keep when a folder was made.
-fn identity(dir: &Path) -> Option<String> {
+pub fn identity(dir: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     let m = dir.symlink_metadata().ok().filter(|m| m.is_dir())?;
     let made = m.created().ok()?.duration_since(UNIX_EPOCH).ok()?;
@@ -936,7 +1062,10 @@ pub fn prune(
         place.push(b'\n');
         place.extend(identity(dir).unwrap_or_default().bytes())
     }
-    fs::write(marks.join(keep), place)?;
+    // At once, or one cut short would name another folder.
+    let mut mark = tempfile::NamedTempFile::new_in(&marks)?;
+    mark.write_all(&place)?;
+    mark.persist(marks.join(keep))?;
     if budget == 0 && min_disk_gb == 0 {
         return Ok(());
     }
@@ -957,17 +1086,9 @@ pub fn prune(
         let (dir, made) = match place.split_once('\n') {
             Some((dir, made)) => (PathBuf::from(dir), Some(made.to_owned())),
             None if place.is_empty() => (base.join("mirrors").join(&name), None),
-            // Up to 0.5 a mark had no more than the place. It was written when
-            // the lane was last used, so a folder made later is another one.
-            None => {
-                let dir = PathBuf::from(&place);
-                let made = dir.symlink_metadata().and_then(|m| m.created());
-                if !made.is_ok_and(|t| t <= used) {
-                    continue;
-                }
-                let made = identity(&dir);
-                (dir, made)
-            }
+            // Up to 0.5 a mark had no more than the place. Which folder that was
+            // is known once the lane is used again.
+            None => continue,
         };
         if dir.is_symlink() || !dir.is_dir() || made.is_some() && made != identity(&dir) {
             continue;
@@ -987,15 +1108,9 @@ pub fn prune(
     }
     entries.sort_unstable();
     for (_, name, dir, made, inputs, size) in entries {
-        if (budget == 0 || total <= budget)
-            && (min_disk_gb == 0
-                || limits::Reading::observe(&limits::Limits {
-                    min_disk_gb,
-                    ..Default::default()
-                })
-                .disk
-                    >= min_disk_gb)
-        {
+        // No answer is no reason to delete anything.
+        let full = || min_disk_gb > 0 && limits::free_gb().is_some_and(|n| n < min_disk_gb);
+        if (budget == 0 || total <= budget) && !full() {
             break;
         }
         let lock = fs::File::options()

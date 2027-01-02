@@ -72,6 +72,41 @@ pub struct Reading {
     pub playing: bool,
     pub unavailable: bool,
 }
+/// The questions under way, by their process groups. None of them is reaped
+/// while this is locked, so each number is still theirs.
+static ASKED: Mutex<Vec<i32>> = Mutex::new(vec![]);
+fn asked(cmd: &mut Command) -> Option<std::process::Child> {
+    let mut all = ASKED.lock().unwrap();
+    let child = cmd.process_group(0).spawn().ok()?;
+    all.push(child.id() as i32);
+    Some(child)
+}
+/// How it ended, if it did.
+fn answered(child: &mut std::process::Child) -> Option<std::process::ExitStatus> {
+    let mut all = ASKED.lock().unwrap();
+    if !lifetime::exited(child.id()).ok()? {
+        return None;
+    }
+    // With what it left running. Until it is reaped, the group is surely its own.
+    hush(child.id() as i32);
+    let status = child.try_wait().ok()??;
+    all.retain(|p| *p != child.id() as i32);
+    Some(status)
+}
+fn hush(group: i32) {
+    unsafe { libc::kill(-group, libc::SIGKILL) };
+}
+/// Ends one that takes too long. One that hangs in the system can't be killed,
+/// so nobody waits for it here.
+fn give_up(mut child: std::process::Child) {
+    let group = child.id() as i32;
+    hush(group);
+    thread::spawn(move || {
+        while answered(&mut child).is_none() {
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+}
 /// The longest that one question to the system may take.
 const PROBE: Duration = Duration::from_secs(10);
 /// What the command says. None: it failed, or took too long.
@@ -84,14 +119,14 @@ fn ask_within(limit: Duration, cmd: &str, args: &[&str]) -> Option<String> {
     let mut path = env::var_os("PATH").unwrap_or_default();
     path.push(":/usr/bin:/bin:/usr/sbin:/sbin:/usr/lib/wsl/lib");
     let start = Instant::now();
-    let mut child = Command::new(cmd)
-        .env("PATH", path)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut child = asked(
+        Command::new(cmd)
+            .env("PATH", path)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )?;
     let mut out = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
@@ -102,16 +137,14 @@ fn ask_within(limit: Duration, cmd: &str, args: &[&str]) -> Option<String> {
     // It closes its output just before it ends.
     let mut nap = Duration::from_micros(200);
     while text.is_ok() && start.elapsed() < limit {
-        if let Some(status) = child.try_wait().ok()? {
+        if let Some(status) = answered(&mut child) {
             let text = text.ok()?.ok().filter(|_| status.success())?;
             return Some(String::from_utf8_lossy(&text).into_owned());
         }
         thread::sleep(nap);
         nap = (nap * 2).min(Duration::from_millis(10));
     }
-    let _ = child.kill();
-    // One that hangs in the system can't even be killed.
-    thread::spawn(move || child.wait());
+    give_up(child);
     None
 }
 pub fn capture(cmd: &str, args: &[&str]) -> String {
@@ -127,26 +160,21 @@ fn number(s: &str, needle: &str) -> u64 {
         .unwrap_or(0)
 }
 fn rule(text: &str) -> Option<bool> {
-    let mut child = Command::new("sh")
-        .args(["-c", text])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .ok()?;
+    let mut child = asked(
+        Command::new("sh")
+            .args(["-c", text])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )?;
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(3) {
-        if let Ok(Some(result)) = child.try_wait() {
+        if let Some(result) = answered(&mut child) {
             return Some(result.success());
         }
         thread::sleep(Duration::from_millis(25));
     }
-    // Our child is the leader and hasn't been reaped.
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
-    }
-    let _ = child.wait();
+    give_up(child);
     eprintln!("cfleet: pause rule timed out; skipping it for one minute");
     None
 }
@@ -164,6 +192,14 @@ pub fn code(why: &str) -> &'static str {
         "foreground application" => "in_use",
         _ => "owner_active",
     }
+}
+fn free(df: &str) -> Option<u64> {
+    let kb = df.lines().nth(1)?.split_whitespace().nth(3)?;
+    Some(kb.parse::<u64>().ok()? / 1_048_576)
+}
+/// What the disk has left, in GB. None: the system doesn't say.
+pub fn free_gb() -> Option<u64> {
+    free(&ask("df", &["-Pk", "."])?)
 }
 impl Reading {
     /// Before the first answer: on a Mac, as if on battery and in use.
@@ -241,13 +277,7 @@ impl Reading {
         if l.min_disk_gb > 0
             && let Some(s) = ask("df", &["-Pk", "."])
         {
-            r.disk = s
-                .lines()
-                .nth(1)
-                .and_then(|line| line.split_whitespace().nth(3))
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0)
-                / 1_048_576
+            r.disk = free(&s).unwrap_or(0)
         }
         r
     }
@@ -426,6 +456,7 @@ struct Latest {
 pub struct Watch {
     latest: Arc<Mutex<Latest>>,
     done: Arc<AtomicBool>,
+    thread: thread::JoinHandle<()>,
 }
 impl Watch {
     /// `also`: what else to look at now and then.
@@ -438,7 +469,7 @@ impl Watch {
         }));
         let done = Arc::new(AtomicBool::new(false));
         let (ours, end) = (latest.clone(), done.clone());
-        thread::spawn(move || {
+        let thread = thread::spawn(move || {
             while !end.load(Ordering::Relaxed) {
                 also();
                 {
@@ -455,7 +486,11 @@ impl Watch {
                 thread::sleep(Duration::from_millis(80));
             }
         });
-        Self { latest, done }
+        Self {
+            latest,
+            done,
+            thread,
+        }
     }
     pub fn refresh(&self, free: bool, rank: u32) {
         let mut l = self.latest.lock().unwrap();
@@ -471,7 +506,17 @@ impl Watch {
 }
 impl Drop for Watch {
     fn drop(&mut self) {
-        self.done.store(true, Ordering::Relaxed)
+        self.done.store(true, Ordering::Relaxed);
+        // This process may end now, and nobody would give up on its questions.
+        for _ in 0..200 {
+            if self.thread.is_finished() {
+                break;
+            }
+            for group in ASKED.lock().unwrap().iter() {
+                hush(*group)
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 pub fn cpu_ticks() -> Option<(u64, u64)> {

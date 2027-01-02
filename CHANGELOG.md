@@ -6,13 +6,14 @@ Use builds of one version on all sides. `cfleet` sends its own build to the othe
 
 ## Unreleased
 
-- Making room no longer deletes a folder that isn't the lane any more. With `mirrors` set, cfleet remembered only where a lane was, so a folder of yours that later had that name could go. It now also checks that it is the same folder.
-- `cfleet fetch` brings results only to the checkout that ran the job, or to another one if that is gone. From a second checkout it replaced older files there, and the first couldn't get its results any more.
+- Making room no longer deletes a folder that isn't the lane any more. With `mirrors` set, cfleet remembered only where a lane was, so a folder of yours that later had that name could go. It now also checks that it is the same folder, and leaves a lane from before this version alone until it is used again. A disk that can't be read no longer counts as a full one.
+- `cfleet fetch` brings results only to the checkout that ran the job, or to another one if that is gone. From a second checkout it replaced older files there, and the first couldn't get its results any more. This also holds if another folder took the checkout's place while the job ran.
 - A folder from `cfleet stage` is always a copy. Below the state directory its files were links to the kept inputs, so editing one changed what later jobs got.
-- A `skip` with `[` or `\` in it also protects what a job made there. The next run deleted it.
+- A `skip` with `[` or `\` in it also protects what a job made there. The next run deleted it. So did a `?` that stands for a letter such as `é`.
 - `cfleet queue --dir` and `cfleet run` wait for each other if they use the same folder.
 - A damaged line in the ledger costs only that line. After a power cut, half a line could take the next record with it, or keep `run`, `here` and even `mine` from working. Each record is now on the disk before the next step.
 - `cfleet failed` also shows the output of a job that had to wait for a machine's owner first.
+- `cfleet failed` keeps the last error even if much other output came at the same moment, which could push it out.
 - `/api/v1/events` no longer misses a job that ended just as the ledger was shortened.
 - `ledger`, `mine` and `here` read the ledger before or after they have the queue to themselves. With a long one, all other jobs waited meanwhile.
 - A job stops in time also while the system is slow to answer cfleet's questions about power, heat, memory or disk. Such a question could hold up the stop for so long that the job was already running somewhere else. Each now has 10 seconds, and without an answer the last one counts.
@@ -21,11 +22,12 @@ Use builds of one version on all sides. `cfleet` sends its own build to the othe
 - `cfleet fetch` collects what it can when one of several results isn't there yet, and older results don't replace those of a later job.
 - `--fetch all` returns nothing for an attempt that never began. It could bring back the files of an earlier job.
 - A job that removes its `out/` keeps its exit code. It ended with 1, and its results could never be collected.
+- Results come back whole or not at all. If the disk was full, a file couldn't be read or you had edited one of them, part of them could replace older ones. An edit made while they arrive is kept too.
 - The CPU time and memory in the ledger are the job's alone. cfleet's own questions to the system were counted too.
 - The API gives a Mac's CPU use from the first answer on. It was sometimes empty.
 - An `--alone` job no longer starts beside a `--quick` one. While it waits for the last of those, no new one starts.
 - A waiting job doesn't go to a machine that was disabled or removed meanwhile.
-- Two jobs that each run something in the other's lane no longer wait for each other forever. The second of these runs ends at once and says why.
+- Two jobs that each run something in the other's lane no longer wait for each other forever. The second of these runs ends at once and says why. The same goes for `cfleet queue --dir` in a folder that a job around it has.
 - `cfleet queue` keeps several arguments apart, as its help says: `-- printf '%s' 'a b'` has two. They were joined into one command for the shell. To use the shell's `$NAME` or `&&`, give the whole command as one argument.
 
 ## 0.5.0 (2027-01-02)

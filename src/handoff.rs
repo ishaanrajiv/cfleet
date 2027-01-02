@@ -123,6 +123,7 @@ impl Handoff {
                             .mine
                             .get(j.machine.as_ref().unwrap())
                             .is_some_and(|m| m.deadline.is_some())
+                            || pool.gone(lease.dir).contains(&name)
                             || s.choose(pool, j).as_ref().map(|v| &v.0) != Some(&name)
                         {
                             return Ok(false);

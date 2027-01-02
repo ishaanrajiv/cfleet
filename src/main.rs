@@ -297,7 +297,7 @@ struct Direct {
     #[arg(long)]
     gpu_alone: bool,
     /// A look at existing files: no queue, nothing sent, 20 seconds at most
-    #[arg(long)]
+    #[arg(long,conflicts_with_all=["alone","when_away"])]
     quick: bool,
     /// Start on a machine that is on battery, too
     #[arg(long = "on-battery", alias = "lid-ok")]
