@@ -66,13 +66,17 @@ pub fn signal(pids: &BTreeSet<i32>, signals: &[i32]) {
         }
     }
 }
+/// Lists before the first signal: a process in a session of its own is traced
+/// through its parents, and they may not outlive it. Lists again after, for
+/// what was forked in between.
 pub fn signal_all(leader: i32, signals: &[i32]) -> BTreeSet<i32> {
+    let mut pids = family(leader);
     unsafe {
         for &s in signals {
             libc::kill(-leader, s);
         }
     }
-    let pids = family(leader);
+    pids.extend(family(leader));
     signal(&pids, signals);
     pids
 }

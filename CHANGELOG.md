@@ -10,6 +10,7 @@ Use builds of one version on all sides. `cfleet` sends its own build to the othe
 - `cfleet run` takes a lane back to the machine where it last ran, if that one has room, so a build there goes on from its files. Any other job on that machine sent the lane to one of the same `order`, where it built from nothing. A failed run counts as well, and runs of the last 14 days do. A lower `order`, `free`, `avoid`, `--on` and reservations still go first.
 - `cfleet run <lane> --quick` looks on the machine where the lane last ran, and waits for it if need be. On another it ran in an empty folder, and `ls` passed without showing anything.
 - `cfleet mac` also takes a lane back to the Mac where it failed within the last half hour. Only a run that passed counted, so the run after a fix could build from nothing on another Mac. A look with `--quick` no longer counts: it builds nothing.
+- Stopping a job also stops what it started in a session of its own, for example with `setsid`. Such a process could stay behind once the job's shell had ended, and the job moved to another machine only after it was done.
 
 ## 0.3.0 (2027-01-01)
 
