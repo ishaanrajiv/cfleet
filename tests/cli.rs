@@ -4711,16 +4711,25 @@ fn results_go_only_where_their_folder_was() {
     assert_eq!(theirs, "second\n");
 }
 #[test]
-fn a_result_that_is_a_hard_link_to_another_is_replaced() {
+fn results_that_are_hard_links_to_each_other_are_replaced() {
     let l = Lab::new();
-    let job = ["run", "a", "date +%N > out/one; cp out/one out/two"];
+    let job = [
+        "run",
+        "a",
+        "for i in 1 2 3 4 5 6; do echo new > out/$i; done",
+    ];
     l.ok(&job);
     let out = l.project.join("out/a");
-    fs::remove_file(out.join("two")).unwrap();
-    fs::hard_link(out.join("one"), out.join("two")).unwrap();
-    l.ok(&["run", "a", "echo new > out/one; echo newer > out/two"]);
-    assert_eq!(fs::read_to_string(out.join("one")).unwrap(), "new\n");
-    assert_eq!(fs::read_to_string(out.join("two")).unwrap(), "newer\n");
+    fs::write(out.join("1"), "old").unwrap();
+    for i in 2..7 {
+        fs::remove_file(out.join(i.to_string())).unwrap();
+        fs::hard_link(out.join("1"), out.join(i.to_string())).unwrap();
+    }
+    l.ok(&job);
+    for i in 1..7 {
+        let file = out.join(i.to_string());
+        assert_eq!(fs::read_to_string(file).unwrap(), "new\n");
+    }
 }
 #[test]
 fn a_direct_job_runs_in_the_folder_it_was_given() {
