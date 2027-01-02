@@ -333,6 +333,20 @@ fn direct_job(
     } else {
         None
     };
+    // It waits for the folder's lock, which a job around it may have.
+    let here = pool.machine[&job.eligible[0]].ssh.is_none();
+    let held = if here { queue::held(home) } else { vec![] };
+    if here
+        && !job.here
+        && !job.quick
+        && !held.is_empty()
+        && let Ok(folder) = path.canonicalize()
+    {
+        let mut lanes = held.clone();
+        lanes.push(files::folder_lock(home, &folder)?);
+        job.inner.insert(job.id.clone(), lanes);
+    }
+    let held: String = held.iter().map(|l| format!(":{l}")).collect();
     let lease = Lease::join(home, job)?;
     while let Some(job) = wait(&lease, pool)? {
         let name = job.machine.as_ref().unwrap();
@@ -381,6 +395,7 @@ fn direct_job(
             key: key.clone(),
             mirror,
             all: false,
+            held: held.clone(),
         };
         let mut handoff = handoff::Handoff::default();
         let tail = tail::Tail::new(pool);
@@ -565,6 +580,11 @@ impl Work<'_> {
             threads: j.threads,
             env: self.env.clone(),
             all: self.task.fetch.is_some(),
+            held: if lease.nested() {
+                env::var("CFLEET_HELD").unwrap_or_default()
+            } else {
+                String::new()
+            },
             argv: vec![
                 self.task
                     .command

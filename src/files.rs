@@ -548,16 +548,20 @@ impl Receipt {
     pub fn path(&self, home: &Path) -> PathBuf {
         home.join("pending").join(&self.key)
     }
-    /// Only for the one that holds it. `late`: nobody waited for them, so what a
-    /// later job has returned since stays.
-    pub fn get(&self, home: &Path, pool: &Pool, root: &Path, late: bool) -> Result<worker::End> {
-        valid(&self.key)?;
+    fn same(&self, root: &Path, late: bool) -> Result<()> {
         ensure!(
             late || self.root_id.is_none() || self.root_id == identity(root),
             "{} was moved or replaced while the job ran. Its results wait for `cfleet fetch {}`",
             root.display(),
             self.lane
         );
+        Ok(())
+    }
+    /// Only for the one that holds it. `late`: nobody waited for them, so what a
+    /// later job has returned since stays.
+    pub fn get(&self, home: &Path, pool: &Pool, root: &Path, late: bool) -> Result<worker::End> {
+        valid(&self.key)?;
+        self.same(root, late)?;
         let m = pool
             .machine
             .get(&self.machine)
@@ -591,6 +595,9 @@ impl Receipt {
                 .create(true)
                 .open(managed.join("mutex"))?;
             lock.lock()?;
+            // First all of them beside their places, then each into its place. What
+            // can go wrong mostly does before the first is replaced.
+            let mut ready = vec![];
             for rel in tree(&out)?.keys() {
                 let marker = managed.join(hash(rel.as_os_str().as_encoded_bytes()));
                 let file = dest.join(rel);
@@ -602,8 +609,9 @@ impl Receipt {
                 mkdir(file.parent().unwrap())?;
                 let tmp = tempfile::NamedTempFile::new_in(file.parent().unwrap())?;
                 fs::copy(&src, tmp.path())?;
-                let version = digest(tmp.path())?;
-                // Last, as somebody may have edited it meanwhile.
+                let tmp = tmp.into_temp_path(); // There can be more than may be open.
+                let version = digest(&tmp)?;
+                let seen = version_of(&file);
                 let newer = file.try_exists()?
                     && file
                         .metadata()?
@@ -621,11 +629,17 @@ impl Receipt {
                             continue;
                         }
                     } else if current != version {
-                        bail!(
-                            "newer local output {}; move it aside before fetching",
-                            file.display()
-                        );
+                        return Err(edited(&file));
                     }
+                }
+                ready.push((tmp, version, file, seen, marker));
+            }
+            // They are in the folder that has the name now. Should another take
+            // the name after this, they are no longer found under it.
+            self.same(root, late)?;
+            for (tmp, version, file, seen, marker) in ready {
+                if version_of(&file) != seen {
+                    return Err(edited(&file));
                 }
                 tmp.persist(file)?;
                 fs::write(marker, format!("{version}\n{}", self.started))?;
@@ -641,6 +655,18 @@ impl Receipt {
         }
         Ok(end)
     }
+}
+fn edited(file: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "newer local output {}; move it aside before fetching",
+        file.display()
+    )
+}
+/// Changes with every edit, also one that puts another file in its place.
+fn version_of(file: &Path) -> Option<(u64, u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = file.symlink_metadata().ok()?;
+    Some((m.ino(), m.size(), m.ctime(), m.ctime_nsec()))
 }
 pub fn fetch(home: &Path, pool: &Pool, root: &Path, project: &str, lane: &str) -> Result<()> {
     valid(lane)?;
@@ -659,10 +685,16 @@ pub fn fetch(home: &Path, pool: &Pool, root: &Path, project: &str, lane: &str) -
         {
             continue;
         }
-        let Ok(file) = fs::File::open(path) else {
+        let Ok(file) = fs::File::open(&path) else {
             continue; // Its job just ended
         };
-        let r: Receipt = serde_json::from_reader(file)?;
+        let r: Receipt = match serde_json::from_reader(file) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("cfleet: {} is damaged ({e})", path.display());
+                continue;
+            }
+        };
         if r.project == project && r.lane == lane {
             if let Some(other) = r.elsewhere(root) {
                 others.push(other.display().to_string());
@@ -839,11 +871,18 @@ pub fn apply(from: &Path, to: &Path, seed: Option<&str>, keep: &[String]) -> Res
             .arg(protect(path, true, true));
         // For rsync `?` is one byte.
         if path.contains('?') {
-            for name in matching(to, path) {
-                if !name.is_ascii() {
-                    c.arg(protect(&name, false, false))
-                        .arg(protect(&name, false, true));
-                }
+            let mut names = matching(to, path);
+            names.retain(|n| !n.is_ascii());
+            if names.len() > 500 {
+                // More than a command line holds. Rather keep too much.
+                names.clear();
+                let path = path.replace('?', "*");
+                c.arg(protect(&path, true, false))
+                    .arg(protect(&path, true, true));
+            }
+            for name in names {
+                c.arg(protect(&name, false, false))
+                    .arg(protect(&name, false, true));
             }
         }
     }

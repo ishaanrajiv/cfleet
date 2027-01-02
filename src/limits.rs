@@ -84,6 +84,11 @@ fn asked(cmd: &mut Command) -> Option<std::process::Child> {
 /// How it ended, if it did.
 fn answered(child: &mut std::process::Child) -> Option<std::process::ExitStatus> {
     let mut all = ASKED.lock().unwrap();
+    if !lifetime::exited(child.id()).ok()? {
+        return None;
+    }
+    // With what it left running. Until it is reaped, the group is surely its own.
+    hush(child.id() as i32);
     let status = child.try_wait().ok()??;
     all.retain(|p| *p != child.id() as i32);
     Some(status)

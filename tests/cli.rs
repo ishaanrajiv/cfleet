@@ -2844,6 +2844,19 @@ skip=['cache[1]','a\b','c\d-*','e**f']
         "mkdir sub/cé sub/cab; touch sub/cé/made sub/cab/made",
     ]);
     l.ok(&["run", "a", "test -e sub/cé/made && test ! -e sub/cab"]);
+    // However many there are.
+    l.ok(&["run", "a", "for i in $(seq 1100); do mkdir sub/é$i; done"]);
+    fs::write(
+        l.project.join("cfleet.toml"),
+        "name='work'\nlinux='.'\nskip=['sub/?*']\n",
+    )
+    .unwrap();
+    l.ok(&[
+        "run",
+        "a",
+        "for i in $(seq 1100); do mkdir -p sub/é$i; done",
+    ]);
+    l.ok(&["run", "a", "test $(ls sub | wc -l) -ge 1100"]);
 }
 #[test]
 fn unchanged_inputs_are_not_copied_again_and_changes_always_arrive() {
@@ -4453,6 +4466,31 @@ fn a_checkout_that_took_anothers_place_gets_none_of_its_results() {
     success(l.cmd(&["fetch", "a"]).current_dir(&moved).output().unwrap());
     let theirs = fs::read_to_string(moved.join("out/a/data")).unwrap();
     assert_eq!(theirs, "theirs\n");
+    // Also if that happens while it waits for another job's results.
+    fs::remove_dir_all(&l.project).unwrap();
+    fs::rename(&moved, &l.project).unwrap();
+    l.ok(&["run", "a", "echo first > out/data"]);
+    let returned = l.dir.join("state/returned");
+    let locks: Vec<_> = fs::read_dir(returned)
+        .unwrap()
+        .map(|e| fs::File::open(e.unwrap().path().join("mutex")).unwrap())
+        .collect();
+    for lock in &locks {
+        lock.lock().unwrap()
+    }
+    let job = l.start(&["run", "a", "echo second > out/data; touch $LAB/ended"]);
+    l.until(|| l.dir.join("ended").exists());
+    thread::sleep(Duration::from_millis(1500));
+    fs::rename(&l.project, &moved).unwrap();
+    fs::create_dir_all(l.project.join("out/a")).unwrap();
+    fs::write(&mine, "mine").unwrap();
+    fs::File::open(&mine)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    drop(locks);
+    assert_eq!(job.code(), 252);
+    assert_eq!(fs::read_to_string(&mine).unwrap(), "mine");
 }
 #[test]
 fn a_direct_job_cannot_wait_for_the_folder_it_has() {
@@ -4485,6 +4523,29 @@ fn a_direct_job_cannot_wait_for_the_folder_it_has() {
     };
     assert!(held(&[]).contains("held :"));
     assert!(held(&["--quick"]).contains("held \n"));
+    // The other way round, also through a job between them.
+    let run = |command: &str| {
+        let text = format!("{command} 2> $LAB/said");
+        Running(
+            l.cmd(&["run", "a", "-t", "1", &text])
+                .env("TOOL", BIN)
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+        .code()
+    };
+    let queue = "\"$TOOL\" queue local --no-gpu -t 1 --dir . --";
+    for command in [
+        format!("{queue} true"),
+        format!("\"$TOOL\" here -t 1 -- {queue} true"),
+    ] {
+        assert_ne!(run(&command), 0);
+        let said = fs::read_to_string(l.dir.join("said")).unwrap();
+        assert!(said.contains("forever"), "{said}");
+    }
+    // To look at the lane is no use of it.
+    assert_eq!(run("\"$TOOL\" run a --quick true"), 0);
 }
 #[test]
 fn cfleets_questions_end_with_the_job() {
@@ -4500,6 +4561,15 @@ fn cfleets_questions_end_with_the_job() {
         "touch $LAB/running; until test -e $LAB/rule; do sleep .05; done",
     ]);
     let pid = fs::read_to_string(l.dir.join("rule")).unwrap();
+    l.until(|| !lives(&pid));
+    // Also what an answered one left running.
+    fs::write(
+        l.project.join("cfleet.toml"),
+        "name='work'\nlinux='.'\nplaying='sleep 60 & echo $! > $LAB/left; exit 1'\n",
+    )
+    .unwrap();
+    l.ok(&["run", "a", "true"]);
+    let pid = fs::read_to_string(l.dir.join("left")).unwrap();
     l.until(|| !lives(&pid));
 }
 #[test]
@@ -4547,6 +4617,32 @@ fn results_out_of_reach_keep_back_no_others() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("no longer in machines.toml"));
     assert!(l.project.join("out/a/two").exists());
     assert!(pending[0].exists() && !pending[1].exists());
+    // Nor does a damaged receipt.
+    fs::write(&pending[0], "{").unwrap();
+    fs::write(l.dir.join("block-fetch"), "").unwrap();
+    assert_eq!(l.start(&["run", "a", "echo x > out/three"]).code(), 252);
+    fs::remove_file(l.dir.join("block-fetch")).unwrap();
+    l.ok(&["fetch", "a"]);
+    assert!(l.project.join("out/a/three").exists());
+}
+#[test]
+fn an_edit_keeps_the_whole_return_back() {
+    let l = Lab::new();
+    l.ok(&["run", "a", "echo old > out/a; echo old > out/b"]);
+    let job = l.start(&[
+        "run",
+        "a",
+        "echo new > out/a; echo new > out/b; touch $LAB/running; until test -e $LAB/done; do sleep .05; done",
+    ]);
+    l.until(|| l.dir.join("running").exists());
+    fs::write(l.project.join("out/a/b"), "edited").unwrap();
+    fs::write(l.dir.join("done"), "").unwrap();
+    assert_eq!(job.code(), 252);
+    let read = |n| fs::read_to_string(l.project.join("out/a").join(n)).unwrap();
+    assert_eq!((&*read("a"), &*read("b")), ("old\n", "edited"));
+    fs::remove_file(l.project.join("out/a/b")).unwrap();
+    l.ok(&["fetch", "a"]);
+    assert_eq!((&*read("a"), &*read("b")), ("new\n", "new\n"));
 }
 #[test]
 #[cfg(target_os = "linux")]

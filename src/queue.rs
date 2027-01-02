@@ -251,6 +251,29 @@ pub fn edit<T>(dir: &Path, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T>
     }
     Ok(result)
 }
+fn listed(name: &str) -> Vec<String> {
+    let text = env::var(name).unwrap_or_default();
+    let parts = text.split(':').filter(|s| !s.is_empty());
+    parts.map(str::to_owned).collect()
+}
+/// The folder locks of the jobs that this process runs in. None if they have
+/// ended: a server that a job started keeps its environment.
+pub fn held(dir: &Path) -> Vec<String> {
+    let Ok(key) = env::var("CFLEET_PARENT") else {
+        return vec![];
+    };
+    let state = fs::read(dir.join("state.json")).ok();
+    let state = state.and_then(|b| serde_json::from_slice::<State>(&b).ok());
+    let runs = |s: State| {
+        let mut jobs = s.jobs.iter();
+        jobs.any(|j| format!("{}-{}", j.id, j.attempt) == key)
+    };
+    if state.is_some_and(runs) {
+        listed("CFLEET_HELD")
+    } else {
+        vec![]
+    }
+}
 pub struct Lease<'a> {
     pub dir: &'a Path,
     pub id: String,
@@ -275,17 +298,13 @@ impl<'a> Lease<'a> {
         let Ok(key) = env::var("CFLEET_PARENT") else {
             return Ok(None);
         };
-        let list = |name| -> Vec<String> {
-            let text = env::var(name).unwrap_or_default();
-            let parts = text.split(':').filter(|s| !s.is_empty());
-            parts.map(str::to_owned).collect()
-        };
         // Locks, as two names can be one folder, and a quick run holds none.
         mkdir(folder.parent().context("no folder for lanes")?)?;
         let lock = files::folder_lock(dir, folder)?;
-        let mut lanes = list("CFLEET_HELD");
+        let mut lanes = listed("CFLEET_HELD");
         ensure!(
-            !lanes.contains(&lock) && !list("CFLEET_MIRRORS").iter().any(|m| m == mirror),
+            job.quick
+                || !lanes.contains(&lock) && !listed("CFLEET_MIRRORS").iter().any(|m| m == mirror),
             "nested run cannot reuse an active lane"
         );
         lanes.push(lock);
@@ -356,6 +375,10 @@ impl<'a> Lease<'a> {
         let joined = edit(dir, |s| {
             let mut job = job;
             job.estimates = estimates?;
+            ensure!(
+                !job.inner.values().any(|lanes| s.waits_for_itself(lanes)),
+                "the folder is in use by a job that waits for this one. Both would wait forever"
+            );
             s.authorize(&mut job)?;
             s.jobs.push(job);
             Ok(())
@@ -413,6 +436,7 @@ impl<'a> Lease<'a> {
     pub fn record(&self, mut r: Record) -> Result<()> {
         r.job.attempt = r.job.starts();
         r.job.idle = 0;
+        r.job.inner.clear();
         // Logging must not wait on a busy admission mutex. Never leave a
         // partial record visible when compacting an oversized ledger.
         let writer = File::options()

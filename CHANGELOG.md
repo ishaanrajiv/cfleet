@@ -21,12 +21,12 @@ Use builds of one version on all sides. `cfleet` sends its own build to the othe
 - `cfleet fetch` collects what it can when one of several results isn't there yet, and older results don't replace those of a later job.
 - `--fetch all` returns nothing for an attempt that never began. It could bring back the files of an earlier job.
 - A job that removes its `out/` keeps its exit code. It ended with 1, and its results could never be collected.
-- Results come back whole or not at all. If the disk was full or a file couldn't be read, part of them could replace older ones.
+- Results come back whole or not at all. If the disk was full, a file couldn't be read or you had edited one of them, part of them could replace older ones. An edit made while they arrive is kept too.
 - The CPU time and memory in the ledger are the job's alone. cfleet's own questions to the system were counted too.
 - The API gives a Mac's CPU use from the first answer on. It was sometimes empty.
 - An `--alone` job no longer starts beside a `--quick` one. While it waits for the last of those, no new one starts.
 - A waiting job doesn't go to a machine that was disabled or removed meanwhile.
-- Two jobs that each run something in the other's lane no longer wait for each other forever. The second of these runs ends at once and says why.
+- Two jobs that each run something in the other's lane no longer wait for each other forever. The second of these runs ends at once and says why. The same goes for `cfleet queue --dir` in a folder that a job around it has.
 - `cfleet queue` keeps several arguments apart, as its help says: `-- printf '%s' 'a b'` has two. They were joined into one command for the shell. To use the shell's `$NAME` or `&&`, give the whole command as one argument.
 
 ## 0.5.0 (2027-01-02)

@@ -51,6 +51,9 @@ pub struct Request {
     pub argv: Vec<String>,
     pub env: Map<String, String>,
     pub all: bool,
+    /// The folder locks of the jobs around this one, where it runs on the same machine.
+    #[serde(default)]
+    pub held: String,
 }
 #[derive(Serialize, Deserialize)]
 pub struct End {
@@ -275,16 +278,11 @@ pub fn execute(
     cmd.env("CFLEET_PARENT", parent)
         .env(process::MARK, format!("{above}:{}", req.key))
         .env("CFLEET_MIRRORS", format!("{mirrors}:{}", req.mirror));
-    let outer = if req.policy.nested {
-        env::var("CFLEET_HELD").unwrap_or_default()
-    } else {
-        String::new()
-    };
     cmd.env(
         "CFLEET_HELD",
         match held {
-            Some(lock) => format!("{outer}:{lock}"),
-            None => outer,
+            Some(lock) => format!("{}:{lock}", req.held),
+            None => req.held.clone(),
         },
     );
     if !req.policy.normal && (req.policy.present(&monitor.reading) || here) {
