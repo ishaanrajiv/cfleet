@@ -4,13 +4,13 @@ Versions follow [semantic versioning](https://semver.org). Before 1.0, a minor v
 
 Use builds of one version on all sides. `cfleet` sends its own build to the other machines, so updating the coordinator is enough.
 
-## Unreleased
+## 0.6.0 (2027-01-02)
 
 - Making room no longer deletes a folder that isn't the lane any more. With `mirrors` set, cfleet remembered only where a lane was, so a folder of yours that later had that name could go. It now also checks that it is the same folder, and leaves a lane from before this version alone until it is used again. A disk that can't be read no longer counts as a full one.
 - `cfleet fetch` brings results only to the checkout that ran the job, or to another one if that is gone. From a second checkout it replaced older files there, and the first couldn't get its results any more. This also holds if another folder took the checkout's place while the job ran.
 - A folder from `cfleet stage` is always a copy. Below the state directory its files were links to the kept inputs, so editing one changed what later jobs got.
 - A `skip` with `[` or `\` in it also protects what a job made there. The next run deleted it. So did a `?` that stands for a letter such as `é`.
-- `cfleet queue --dir` and `cfleet run` wait for each other if they use the same folder.
+- `cfleet queue --dir` and `cfleet run` wait for each other if they use the same folder. Update while no `cfleet queue --dir` job is running, as an older one doesn't know this.
 - A damaged line in the ledger costs only that line. After a power cut, half a line could take the next record with it, or keep `run`, `here` and even `mine` from working. Each record is now on the disk before the next step.
 - `cfleet failed` also shows the output of a job that had to wait for a machine's owner first.
 - `cfleet failed` keeps the last error even if much other output came at the same moment, which could push it out.
