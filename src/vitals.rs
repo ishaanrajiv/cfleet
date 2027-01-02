@@ -917,6 +917,14 @@ impl Sampler {
             let jobs = usage(&self.base, &mut self.simulators);
             self.old = self.count(network(&self.fixed.ports).1, disk(&self.base).1, &jobs);
             thread::sleep(Duration::from_millis(500));
+            // macOS repeats an old answer for up to a second if it is asked often.
+            let wait = Instant::now();
+            while self.old.cpu.is_some()
+                && cpu_ticks() == self.old.cpu
+                && wait.elapsed() < Duration::from_millis(1500)
+            {
+                thread::sleep(Duration::from_millis(100));
+            }
         }
         // Ask for what the machine's own rules may leave out.
         let mut reading = limits::Reading::observe(&limits::Limits {

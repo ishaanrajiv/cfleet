@@ -502,31 +502,49 @@ impl Receipt {
         let asked = self.root.as_deref()?;
         (asked != root && asked.is_dir()).then_some(asked)
     }
-    pub fn outcome(&self, home: &Path, machine: &Machine) -> Option<worker::End> {
-        valid(&self.key).ok()?;
+    /// How it ended, as the machine noted. None: nothing is noted there.
+    pub fn outcome(&self, home: &Path, machine: &Machine) -> Result<Option<worker::End>> {
+        valid(&self.key)?;
         let bytes = if let Some(host) = &machine.ssh {
             let r = ssh(host)
                 .arg(format!("cat .cache/cfleet/results/{}/end.json", self.key))
-                .output()
-                .ok()?;
+                .output()?;
+            ensure!(r.status.code() != Some(255), "{} is offline", self.machine);
             if !r.status.success() {
-                return None;
+                return Ok(None);
             }
             r.stdout
         } else {
-            fs::read(home.join("results").join(&self.key).join("end.json")).ok()?
+            match fs::read(home.join("results").join(&self.key).join("end.json")) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                r => r?,
+            }
         };
-        serde_json::from_slice(&bytes).ok()
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+    /// Writes it down and holds it. Whoever finds it free knows that the process
+    /// which waited for these results is gone.
+    pub fn hold(&self, home: &Path) -> Result<fs::File> {
+        let path = self.path(home);
+        mkdir(path.parent().unwrap())?;
+        save(&path, self)?;
+        let claim = fs::File::open(path)?;
+        claim.lock()?;
+        Ok(claim)
+    }
+    /// Keeps it out of later collections: nobody knows whether it ran.
+    pub fn abandon(&self, home: &Path) -> Result<()> {
+        let dir = home.join("unconfirmed");
+        mkdir(&dir)?;
+        Ok(fs::rename(self.path(home), dir.join(&self.key))?)
     }
     pub fn path(&self, home: &Path) -> PathBuf {
         home.join("pending").join(&self.key)
     }
-    pub fn get(&self, home: &Path, pool: &Pool, root: &Path) -> Result<worker::End> {
+    /// Only for the one that holds it. `late`: nobody waited for them, so what a
+    /// later job has returned since stays.
+    pub fn get(&self, home: &Path, pool: &Pool, root: &Path, late: bool) -> Result<worker::End> {
         valid(&self.key)?;
-        let claim = fs::File::open(self.path(home))?;
-        claim
-            .try_lock()
-            .context("another process is collecting these results")?;
         let m = pool
             .machine
             .get(&self.machine)
@@ -568,27 +586,35 @@ impl Receipt {
                 }
                 let src = out.join(rel);
                 ensure!(!src.is_symlink(), "linked result");
-                if file.try_exists()?
+                let newer = file.try_exists()?
                     && file
                         .metadata()?
                         .modified()?
                         .duration_since(UNIX_EPOCH)?
                         .as_millis()
-                        > self.started as u128
-                    && digest(&file)? != digest(&src)?
-                    && fs::read_to_string(&marker).ok().as_ref() != Some(&digest(&file)?)
-                {
-                    bail!(
-                        "newer local output {}; move it aside before fetching",
-                        file.display()
-                    );
+                        > self.started as u128;
+                if newer {
+                    // The digest, and when the job began that it is from.
+                    let marked = fs::read_to_string(&marker).unwrap_or_default();
+                    let (known, from) = marked.split_once('\n').unwrap_or((&marked, "0"));
+                    let current = digest(&file)?;
+                    if current == known {
+                        if late && from.parse().is_ok_and(|t: u64| t > self.started) {
+                            continue;
+                        }
+                    } else if current != digest(&src)? {
+                        bail!(
+                            "newer local output {}; move it aside before fetching",
+                            file.display()
+                        );
+                    }
                 }
                 mkdir(file.parent().unwrap())?;
                 let tmp = tempfile::NamedTempFile::new_in(file.parent().unwrap())?;
                 fs::copy(src, tmp.path())?;
                 let version = digest(tmp.path())?;
                 tmp.persist(file)?;
-                fs::write(marker, version)?;
+                fs::write(marker, format!("{version}\n{}", self.started))?;
             }
         }
         fs::remove_file(self.path(home))?;
@@ -608,6 +634,7 @@ pub fn fetch(home: &Path, pool: &Pool, root: &Path, project: &str, lane: &str) -
     mkdir(&dir)?;
     let mut n = 0;
     let mut others = vec![];
+    let mut found = vec![];
     for item in fs::read_dir(dir)? {
         let path = item?.path();
         if path
@@ -618,21 +645,55 @@ pub fn fetch(home: &Path, pool: &Pool, root: &Path, project: &str, lane: &str) -
         {
             continue;
         }
-        let r: Receipt = serde_json::from_reader(fs::File::open(path)?)?;
+        let Ok(file) = fs::File::open(path) else {
+            continue; // Its job just ended
+        };
+        let r: Receipt = serde_json::from_reader(file)?;
         if r.project == project && r.lane == lane {
             if let Some(other) = r.elsewhere(root) {
                 others.push(other.display().to_string());
                 continue;
             }
-            let end = r.get(home, pool, root)?;
-            println!("{}: {} ({})", r.key, end.how, end.code);
-            n += 1;
+            found.push(r);
         }
+    }
+    found.sort_by_key(|r| r.started);
+    let mut unfinished = vec![];
+    for r in found {
+        let Ok(claim) = fs::File::open(r.path(home)) else {
+            continue; // Collected just now
+        };
+        if claim.try_lock().is_err() {
+            unfinished.push(format!("{}: still running, or being collected", r.key));
+            continue;
+        }
+        if !r.path(home).exists() {
+            continue;
+        }
+        let machine = pool
+            .machine
+            .get(&r.machine)
+            .context("missing result host")?;
+        if r.outcome(home, machine)?.is_none() {
+            // Its caller is gone. The machine ends the job soon after that, and
+            // may still be busy with it.
+            if now().saturating_sub(r.started) > 86_400_000 {
+                r.abandon(home)?
+            }
+            unfinished.push(format!("{}: no result on {}", r.key, r.machine));
+            continue;
+        }
+        let end = r.get(home, pool, root, true)?;
+        println!("{}: {} ({})", r.key, end.how, end.code);
+        n += 1;
+    }
+    for line in &unfinished {
+        eprintln!("cfleet: {line}")
     }
     others.sort_unstable();
     others.dedup();
     ensure!(
-        n > 0 || others.is_empty(),
+        n > 0 || !unfinished.is_empty() || others.is_empty(),
         "the pending results of {project}/{lane} belong to another checkout. Fetch them in {}",
         others.join(" or ")
     );

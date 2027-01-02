@@ -592,18 +592,11 @@ impl Work<'_> {
                 };
                 let mut handoff = handoff::Handoff::default();
                 let mut beat = || pulse(lease, self.pool, estimate, &req, j, &mut handoff);
-                let done = if beat()?.stop || worker::cancelled() {
+                if beat()?.stop || worker::cancelled() {
                     return self.stopped_before_start(j, lease, sent.saturating_sub(start));
-                } else {
-                    if !j.quick {
-                        eprintln!("cfleet: running on {name}");
-                    }
-                    worker::remote(host.zip(bin.as_deref()), &req, tail.as_ref(), beat)
-                };
-                ran = now().saturating_sub(sent);
-                if let Err(e) = &done {
-                    fault(&format!("{name}: {e:#}"))
                 }
+                // Before it starts: the results can be fetched then, also if
+                // this process is killed while the machine finishes.
                 let receipt = files::Receipt {
                     key,
                     project: j.project.clone(),
@@ -612,12 +605,19 @@ impl Work<'_> {
                     started: start,
                     root: Some(self.root.to_owned()),
                 };
-                mkdir(&self.home.join("pending"))?;
-                save(&receipt.path(self.home), &receipt)?;
+                let _claim = receipt.hold(self.home)?;
+                if !j.quick {
+                    eprintln!("cfleet: running on {name}");
+                }
+                let done = worker::remote(host.zip(bin.as_deref()), &req, tail.as_ref(), beat);
+                ran = now().saturating_sub(sent);
+                if let Err(e) = &done {
+                    fault(&format!("{name}: {e:#}"))
+                }
                 let before = now();
                 let mut result = None;
                 for i in 0..3 {
-                    match receipt.get(self.home, self.pool, self.root) {
+                    match receipt.get(self.home, self.pool, self.root, false) {
                         Ok(end) => {
                             result = Some(end);
                             break;
@@ -642,7 +642,7 @@ impl Work<'_> {
                     let code = done.unwrap_or(255);
                     // A failure of the file channel says nothing about whether
                     // the command ran. Read the independent completion record.
-                    let marker = receipt.outcome(self.home, machine);
+                    let marker = receipt.outcome(self.home, machine).ok().flatten();
                     if let Some(marker) = marker {
                         return End {
                             code: if marker.code == 0 { 252 } else { marker.code },
@@ -659,12 +659,7 @@ impl Work<'_> {
                 if end.how == "lost" {
                     // An unacknowledged attempt may be replayed. Never mix
                     // its output into the replacement via a later fetch.
-                    let path = receipt.path(self.home);
-                    let claim = fs::File::open(&path)?;
-                    claim.try_lock().context("results being collected")?;
-                    let abandoned = self.home.join("unconfirmed");
-                    mkdir(&abandoned)?;
-                    fs::rename(path, abandoned.join(&receipt.key))?;
+                    receipt.abandon(self.home)?;
                 } else if end.how == "not fetched" {
                     eprintln!("cfleet: retry with cfleet fetch {}", j.lane);
                 }
@@ -875,7 +870,7 @@ pub fn task(
         if end.how == "lost" {
             // With no completion acknowledgement the old worker can still
             // be alive. Wait beyond its heartbeat timeout before re-admitting.
-            let until = std::time::Instant::now() + Duration::from_secs(24);
+            let until = std::time::Instant::now() + Duration::from_secs(30);
             eprintln!("cfleet: worker disconnected; waiting for the previous lease to expire");
             while std::time::Instant::now() < until {
                 if worker::cancelled() {

@@ -183,7 +183,7 @@ pub fn check_worker() -> Result<i32> {
     let mut monitor = limits::Monitor::new(&claim.policy, &base)?;
     match monitor.update(false) {
         limits::Decision::Stop => return Ok(251),
-        limits::Decision::Wait(reason) if *reason != "free disk" => {
+        limits::Decision::Wait(reason) if reason != "free disk" => {
             eprintln!("cfleet: waiting for {reason}");
             return Ok(250);
         }

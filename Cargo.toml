@@ -26,3 +26,7 @@ walkdir = "2"
 
 [profile.release]
 strip = true
+
+# Each first transfer hashes the whole program, which takes seconds without.
+[profile.dev.package.sha2]
+opt-level = 3

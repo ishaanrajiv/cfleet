@@ -4,6 +4,7 @@ use std::{
     os::unix::process::{CommandExt, ExitStatusExt},
     process::Stdio,
     sync::{
+        Arc, Mutex,
         atomic::{AtomicI32, Ordering},
         mpsc,
     },
@@ -260,15 +261,17 @@ pub fn execute(
         .env("CFLEET_ACTIVE", "1")
         .env_remove("CFLEET_ON")
         .env_remove("CFLEET_WHY");
-    let (parent, mirrors) = if req.policy.nested {
+    let (parent, mirrors, above) = if req.policy.nested {
         (
             env::var("CFLEET_PARENT")?,
             env::var("CFLEET_MIRRORS").unwrap_or_default(),
+            env::var(process::MARK).unwrap_or_default(),
         )
     } else {
-        (req.key.clone(), String::new())
+        (req.key.clone(), String::new(), String::new())
     };
     cmd.env("CFLEET_PARENT", parent)
+        .env(process::MARK, format!("{above}:{}", req.key))
         .env("CFLEET_MIRRORS", format!("{mirrors}:{}", req.mirror));
     if !req.policy.normal && (req.policy.present(&monitor.reading) || here) {
         // Only lower the priority of this child.
@@ -300,8 +303,8 @@ pub fn execute(
     if initial.stop || cancelled() {
         return Ok(initial.ending());
     }
-    let guard = lifetime::Guard::arm(&mut cmd)?;
-    let mut child = match cmd.spawn() {
+    let guard = lifetime::Guard::arm(&mut cmd, &req.key)?;
+    let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("cfleet: {e}");
@@ -324,27 +327,35 @@ pub fn execute(
     let ticks = vitals::cpu_ticks();
     let limit = req.policy.limit.map(Duration::from_secs);
     let leader = child.id() as i32;
+    let key = Some(req.key.as_str());
     let mark = permit.and_then(|_| vitals::Mark::new(base, &req.key, leader));
     let mut suspended = Instant::now();
     let mut sample = Instant::now();
     let mut paused = None::<Instant>;
     let mut paused_ms = 0;
     let count = cfg!(target_os = "macos") && !req.policy.quick;
-    let mut simulators = vitals::Simulators::default();
-    if count {
-        simulators.look(leader)
-    }
-    let mut looked = Instant::now();
-    let mut end = loop {
+    let simulators = Arc::new(Mutex::new(vitals::Simulators::default()));
+    let watch = {
+        let simulators = simulators.clone();
+        let mut looked = None::<Instant>;
+        limits::Watch::start(monitor, move || {
+            if count && looked.is_none_or(|t| t.elapsed().as_secs() >= 4) {
+                simulators.lock().unwrap().look(leader);
+                looked = Some(Instant::now());
+            }
+        })
+    };
+    let (mut end, used) = loop {
         if lifetime::exited(child.id())? {
-            drop(guard);
-            let status = child.wait()?;
-            break End::new(
+            guard.finished();
+            let (status, used) = lifetime::collect(child.id())?;
+            let end = End::new(
                 status
                     .code()
                     .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)),
                 if status.success() { "passed" } else { "failed" },
             );
+            break (end, used);
         }
         if req.policy.limits.cores.is_some()
             && cfg!(target_os = "linux")
@@ -353,16 +364,12 @@ pub fn execute(
             limits::sample_busy(base);
             sample = Instant::now();
         }
-        if count && looked.elapsed().as_secs() >= 4 {
-            simulators.look(leader);
-            looked = Instant::now();
-        }
         let check = poll();
         if let Ok(p) = &check {
-            monitor.refresh(p.free, p.rank)
+            watch.refresh(p.free, p.rank)
         }
         let timeout = limit.is_some_and(|n| began.elapsed() >= n);
-        let state = monitor.update(true);
+        let state = watch.decision();
         if cancelled()
             || timeout
             || !matches!(&check,Ok(p) if !p.stop)
@@ -371,7 +378,7 @@ pub fn execute(
             // Keep the group leader unreaped through both signals to prevent PID reuse.
             // List first: once the leader is gone, a child in a session of its
             // own can no longer be traced back to it.
-            let ours = process::signal_all(leader, &[libc::SIGCONT, libc::SIGTERM]);
+            let ours = process::signal_all(leader, key, &[libc::SIGCONT, libc::SIGTERM]);
             let grace = Instant::now();
             // Each of them gets the time to save, also after the shell has gone.
             let others = |p: &i32| *p != leader && unsafe { libc::kill(*p, 0) } == 0;
@@ -385,15 +392,16 @@ pub fn execute(
                 &[libc::SIGKILL],
             );
             drop(guard);
-            child.wait()?;
+            let (_, used) = lifetime::collect(child.id())?;
             let pulse = check?;
-            break if timeout {
+            let end = if timeout {
                 End::new(124, "timeout")
             } else if cancelled() {
                 End::new(cancel_code(), "cancelled")
             } else {
                 pulse.ending()
             };
+            break (end, used);
         }
         if let Decision::Wait(reason) = state {
             if paused.is_none() {
@@ -401,12 +409,12 @@ pub fn execute(
                 if let Some(m) = &mark {
                     m.paused(Some(reason))
                 }
-                process::signal_all(leader, &[libc::SIGSTOP]);
+                process::signal_all(leader, key, &[libc::SIGSTOP]);
                 paused = Some(Instant::now());
                 suspended = Instant::now();
             } else if suspended.elapsed().as_secs() >= 1 {
                 // Catch what was forked between the listing and the signal.
-                process::signal_all(leader, &[libc::SIGSTOP]);
+                process::signal_all(leader, key, &[libc::SIGSTOP]);
                 suspended = Instant::now();
             }
         } else if let Some(t) = paused.take() {
@@ -414,7 +422,7 @@ pub fn execute(
             if let Some(m) = &mark {
                 m.paused(None)
             }
-            process::signal_all(leader, &[libc::SIGCONT]);
+            process::signal_all(leader, key, &[libc::SIGCONT]);
         }
         thread::sleep(Duration::from_millis(80));
     };
@@ -435,24 +443,20 @@ pub fn execute(
         end = End::new(249, "out of memory");
     }
     end.paused_ms = paused_ms + paused.map_or(0, |t| t.elapsed().as_millis() as u64);
-    end.reading = Some(monitor.reading);
-    // Each one-shot supervisor runs exactly one job. POSIX reports KB on
-    // Linux and bytes on macOS.
-    unsafe {
-        let mut u: libc::rusage = std::mem::zeroed();
-        if libc::getrusage(libc::RUSAGE_CHILDREN, &mut u) == 0 {
-            let units = if cfg!(target_os = "macos") {
-                1048576
-            } else {
-                1024
-            };
-            end.peak_mb = (u.ru_maxrss as u64).div_ceil(units);
-            end.cpu_ms = ((u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1000
-                + i64::from((u.ru_utime.tv_usec + u.ru_stime.tv_usec) as i32) / 1000)
-                as u64;
-        }
-    }
+    end.reading = Some(watch.reading());
+    drop(watch);
+    // In KB on Linux and in bytes on macOS.
+    let units = if cfg!(target_os = "macos") {
+        1048576
+    } else {
+        1024
+    };
+    end.peak_mb = (used.ru_maxrss as u64).div_ceil(units);
+    end.cpu_ms = ((used.ru_utime.tv_sec + used.ru_stime.tv_sec) * 1000
+        + i64::from((used.ru_utime.tv_usec + used.ru_stime.tv_usec) as i32) / 1000)
+        as u64;
     if !req.policy.quick {
+        let mut simulators = simulators.lock().unwrap();
         if count {
             simulators.look(leader)
         }
@@ -469,10 +473,15 @@ pub fn execute(
     }
     Ok(end)
 }
+type Versions = Map<PathBuf, (u64, u64, i64, i64)>;
 // A command may write the same bytes again, and the change time tells. It is
 // enough by itself: nothing here reads what a lane has collected in out/.
-fn output_versions(out: &Path) -> Result<Map<PathBuf, (u64, u64, i64, i64)>> {
+fn output_versions(out: &Path) -> Result<Versions> {
     use std::os::unix::fs::MetadataExt;
+    // The command may have removed it.
+    if !out.is_dir() {
+        return Ok(Map::new());
+    }
     let mut files = Map::new();
     for item in walkdir::WalkDir::new(out) {
         let e = item?;
@@ -485,6 +494,18 @@ fn output_versions(out: &Path) -> Result<Map<PathBuf, (u64, u64, i64, i64)>> {
         }
     }
     Ok(files)
+}
+/// Sets aside what the command wrote to `out`.
+fn collect(out: &Path, before: &Versions, to: &Path) -> Result<()> {
+    for (rel, version) in output_versions(out)? {
+        if before.get(&rel) == Some(&version) {
+            continue;
+        }
+        let dest = to.join(&rel);
+        mkdir(dest.parent().unwrap())?;
+        fs::copy(out.join(rel), dest)?;
+    }
+    Ok(())
 }
 fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<Pulse>) -> Result<End> {
     valid(&req.mirror)?;
@@ -601,16 +622,23 @@ fn mirrored(base: &Path, req: &Request, mut poll: impl FnMut() -> Result<Pulse>)
     } else {
         output_versions(&out)?
     };
-    let end = execute(req, &dir, false, account, permit.as_ref(), poll)?;
-
-    if !matches!(end.how.as_str(), "stopped" | "cancelled" | "disconnected") {
-        for (rel, digest) in output_versions(&out)? {
-            if before.get(&rel) == Some(&digest) {
-                continue;
-            }
-            let dest = result.join("out").join(&rel);
-            mkdir(dest.parent().unwrap())?;
-            fs::copy(out.join(rel), dest)?;
+    let mut end = execute(req, &dir, false, account, permit.as_ref(), poll)?;
+    // What is there may be from an earlier job, if this one never began.
+    let ran = !matches!(
+        end.how.as_str(),
+        "held" | "graphics unavailable" | "spawn failed"
+    );
+    if ran
+        && !matches!(end.how.as_str(), "stopped" | "cancelled" | "disconnected")
+        && let Err(e) = collect(&out, &before, &result.join("out"))
+    {
+        eprintln!(
+            "cfleet: not all results could be collected. They are still in the lane's out/ on {}: {e:#}",
+            req.machine
+        );
+        end.how = "not fetched".into();
+        if end.code == 0 {
+            end.code = 252
         }
     }
     finish(end)
