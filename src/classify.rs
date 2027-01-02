@@ -21,12 +21,23 @@ pub fn compile_only(s: &str) -> bool {
     }
     build
 }
-/// The programs a command runs, such as `cargo test` or `scripts/render`. Of
-/// their arguments only what says which program it is: the ledger keeps this.
+/// The programs a command runs, such as `cargo test` or `scripts/render`. The
+/// ledger keeps this, and a command may hold secrets. So it names only what is
+/// surely a program, and of the arguments only a script or a known verb.
 pub fn kind(s: &str) -> String {
     let mut found: Vec<String> = vec![];
-    for words in commands(&s.replace("{threads}", "1")).unwrap_or_default() {
-        let name = match program(&words) {
+    let line = certain(&s.replace("{threads}", "1"));
+    for words in line.and_then(|s| commands(&s)).unwrap_or_default() {
+        let mut words = &words[..];
+        while words.first().is_some_and(|w| {
+            matches!(
+                w.as_str(),
+                "if" | "then" | "elif" | "else" | "while" | "until" | "do"
+            )
+        }) {
+            words = &words[1..]
+        }
+        let name = match program(words) {
             [sh, c, line, ..]
                 if c.starts_with('-')
                     && c.ends_with('c')
@@ -41,6 +52,59 @@ pub fn kind(s: &str) -> String {
         }
     }
     found.join(" + ")
+}
+/// The line without its comments, up to the first text that it feeds to a
+/// program. None where splitting it could take a value for a program: inside
+/// an expansion, a list, a pattern or a condition.
+fn certain(s: &str) -> Option<String> {
+    let mut quote = None;
+    let mut escape = false;
+    let mut comment = false;
+    let mut text = String::new();
+    let mut bare = String::new();
+    for (i, c) in s.char_indices() {
+        let rest = &s[i..];
+        if comment {
+            if c != '\n' {
+                continue;
+            }
+            comment = false
+        }
+        if escape {
+            escape = false
+        } else if c == '\\' && quote != Some('\'') {
+            escape = true
+        } else if quote == Some(c) {
+            quote = None
+        } else if quote != Some('\'') {
+            let expands = ["$(", "${", "$'", "$\"", "$[", "`"];
+            if expands.iter().any(|x| rest.starts_with(x)) {
+                return None;
+            }
+            if quote.is_none() {
+                let word = text.ends_with(|c: char| c.is_whitespace() || ";&|()".contains(c));
+                if c == '#' && (word || text.is_empty()) {
+                    comment = true;
+                    continue;
+                }
+                if rest.starts_with("<<") {
+                    break;
+                }
+                let group = c == '(' && !(word || text.is_empty());
+                let odd = ["((", "[[", "<(", ">("].iter().any(|x| rest.starts_with(x));
+                if group || odd || "{}".contains(c) {
+                    return None;
+                }
+                if matches!(c, '\'' | '"') {
+                    quote = Some(c)
+                }
+                bare.push(c)
+            }
+        }
+        text.push(c)
+    }
+    let cases = |w: &str| matches!(w, "case" | "esac" | "select" | "function" | "coproc");
+    (!bare.split(|c: char| !c.is_alphanumeric()).any(cases)).then_some(text)
 }
 fn base(tool: &str) -> &str {
     tool.rsplit('/').next().unwrap_or(tool)
@@ -63,21 +127,65 @@ fn name(w: &[String]) -> String {
             s.trim_start_matches("./").to_owned()
         }
     };
-    if trivial(tool) || !plain(&tool) {
+    if trivial(tool) || matches!(tool.as_str(), "for" | "done" | "fi") || !plain(&tool) {
         return String::new();
     }
     let first = short(tool);
-    let next = w[1..].iter().find(|s| !s.starts_with('-')).filter(plain);
-    match (base(&first), next) {
-        ("sh" | "bash" | "zsh" | "node" | "ruby" | "perl", Some(script)) => short(script),
-        (python, Some(script)) if python.starts_with("python") => short(script),
-        (
-            "swift" | "cargo" | "go" | "dotnet" | "xcodebuild" | "npm" | "pnpm" | "yarn" | "bun"
-            | "uv" | "make" | "just" | "docker" | "gradlew" | "gradle" | "bazel" | "zig",
-            Some(verb),
-        ) => format!("{first} {}", short(verb)),
+    // The script comes first, or after switches that surely take no value.
+    let script = |switches: &str| {
+        let switch = |s: &&String| {
+            s.strip_prefix('-')
+                .is_some_and(|s| !s.is_empty() && s.chars().all(|c| switches.contains(c)))
+        };
+        let next = w[1..].iter().find(|s| !switch(s)).filter(plain);
+        next.map_or(first.clone(), |s| short(s))
+    };
+    match base(&first) {
+        "sh" | "bash" | "zsh" => script("euxlv"),
+        "node" | "ruby" | "perl" => script("w"),
+        python if python.starts_with("python") => script("uBEIOsm"),
+        "swift" | "cargo" | "go" | "dotnet" | "xcodebuild" | "npm" | "pnpm" | "yarn" | "bun"
+        | "uv" | "make" | "just" | "docker" | "gradlew" | "gradle" | "bazel" | "zig" => {
+            match w[1..].iter().find(|s| verb(s)) {
+                Some(verb) => format!("{first} {verb}"),
+                None => first,
+            }
+        }
         _ => first,
     }
+}
+/// What build tools are told to do. Any other argument could be anything.
+fn verb(s: &str) -> bool {
+    matches!(
+        s,
+        "all"
+            | "analyze"
+            | "archive"
+            | "bench"
+            | "build"
+            | "check"
+            | "ci"
+            | "clean"
+            | "clippy"
+            | "compile"
+            | "compose"
+            | "doc"
+            | "exec"
+            | "fmt"
+            | "format"
+            | "generate"
+            | "install"
+            | "lint"
+            | "nextest"
+            | "pack"
+            | "package"
+            | "publish"
+            | "run"
+            | "start"
+            | "sync"
+            | "test"
+            | "vet"
+    )
 }
 /// The words of each command in a line. None if it isn't plain enough to tell.
 fn commands(s: &str) -> Option<Vec<Vec<String>>> {
@@ -215,11 +323,53 @@ mod tests {
                 "ffmpeg",
             ),
             ("sh -c 'cd x; ./render 3'", "render"),
+            ("cargo test | awk '{print $1}' # {x", "cargo test + awk"),
+            ("(cd x && make -j4 all)", "make all"),
+            ("xcodebuild -scheme App test", "xcodebuild test"),
+            ("python3 -m pytest tests", "pytest"),
+            ("for i in 1 2; do scripts/bot $i; done", "scripts/bot"),
+            ("if test -d x; then bash -eu scripts/a; fi", "scripts/a"),
             ("echo hi; true", ""),
             ("$TOOL run", ""),
             ("unfinished 'quote", ""),
         ] {
             assert_eq!(super::kind(text), kind, "{text}");
+        }
+    }
+    #[test]
+    fn kinds_keep_no_secrets() {
+        for text in [
+            "npm --token Secret publish",
+            "npm run Secret",
+            "make deploy Secret",
+            "docker login -p Secret",
+            "python3 -W Secret scripts/a",
+            "python3 -c Secret",
+            "node -e Secret",
+            "bash -o Secret scripts/a",
+            "sh -s Secret",
+            "perl -e Secret",
+            "cat > key <<EOF\nSecret\nEOF\nscripts/a",
+            "python3 - <<'EOF'\nSecret\nEOF",
+            "cargo test # old; Secret",
+            "cargo test # don't; Secret\nmake # isn't; Secret",
+            "KEY=${KEY:-Secret} scripts/a",
+            "scripts/a ${KEY-Secret}",
+            "scripts/a x{Secret,b}",
+            "keys=(Secret b); scripts/a",
+            "scripts/a \"$(echo \"x; Secret\")\"",
+            "scripts/a `echo; Secret`",
+            "scripts/a $'it\\'s; Secret' 'x'",
+            "case $x in a) scripts/a;; Secret) scripts/b;; esac",
+            "[[ $x == a || Secret ]] && scripts/a",
+            "((x = 1 || Secret))",
+            "for i in Secret; do scripts/a; done",
+            "sh -c 'npm --token Secret publish; cat <<EOF\nSecret\nEOF'",
+            "KEY=Secret scripts/a --key Secret --key=Secret",
+            "scripts/a \\\nSecret",
+        ] {
+            let kind = super::kind(text);
+            assert!(!kind.contains("Secret"), "{text}: {kind}");
         }
     }
     #[test]

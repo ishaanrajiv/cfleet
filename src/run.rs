@@ -745,6 +745,7 @@ pub fn task(
         fingerprint: files::hash(&serde_json::to_vec(&(&t.command, &project.env))?),
         ..Job::new()
     };
+    let live = edit(home, |s| Ok(s.jobs.clone()))?;
     let log = read_log(home)?;
     j.family = history::family(&t.command);
     j.kind = project.kind(&t.command);
@@ -753,7 +754,7 @@ pub fn task(
         .iter()
         .map(|n| (n.clone(), history::estimate(&log, &j, n)))
         .collect();
-    speed::inform(&log, pool, &mut j);
+    speed::inform(&log, &live, pool, &mut j);
     j.recent = history::built(&log, &j, if mac { 1_800_000 } else { history::MEMORY });
     if let Some(last) = j.recent.clone().filter(|n| j.eligible.contains(n)) {
         if mac {

@@ -75,7 +75,7 @@ impl Job {
         self.attempt.saturating_sub(self.idle)
     }
     /// The cores it likely keeps busy on a machine.
-    fn cores(&self, name: &str) -> f64 {
+    pub fn cores(&self, name: &str) -> f64 {
         let usual = self.estimates.get(name).map_or(4., |e| e.cores);
         usual.min(self.want as f64)
     }
@@ -683,7 +683,7 @@ impl State {
         let best = ms(usual).and_then(|now| {
             (0..open.len())
                 .filter_map(|i| Some((i, ms(i)?)))
-                .filter(|(_, then)| now > then * speed::CLEAR && now - then > speed::WORTH_MS)
+                .filter(|(_, then)| now >= then * speed::CLEAR && now - then > speed::WORTH_MS)
                 .min_by(|a, b| a.1.total_cmp(&b.1))
         });
         let best = best.map_or(usual, |(i, _)| i);

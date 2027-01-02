@@ -40,14 +40,14 @@ Lanes are kept under `~/.cache/cfleet/mirrors`, in folders with hashed names. Se
 
 One machine is often faster at one kind of work and slower at another, so `cfleet run` and `cfleet mac` go by what the ledger says. There is nothing to set up, and it stays on the coordinator.
 
-- **Kinds.** A kind is the programs a command runs, such as `cargo test`, `ffmpeg` or `scripts/render`. Machines are compared through commands of a kind that ran on several of them. Until there are any, a kind counts like all other work, and a new machine like the average one. Each difference is believed more as matching runs add up. Runs fade within days, so a machine that got slower or faster is noticed.
+- **Kinds.** A kind is the programs a command runs, such as `cargo test`, `ffmpeg` or `scripts/render`. Other arguments don't count, and a line with `$(...)`, `${...}` or the like has no kind unless you give it one. Machines are compared through commands of a kind that ran on several of them. Until there are any, a kind counts like all other work, and a new machine like the average one. Each difference is believed more as matching runs add up. Runs fade within days, so a machine that got slower or faster is noticed.
 - **Busy machines.** Each run records how many cores everything else on the machine used meanwhile, whether cfleet started it or not. What that does to a run is learned for each machine and taken off, so one that was full when it was measured doesn't count as slow. What runs there when a job is placed counts again.
 - **Moving has a price.** The time to send files and to build in an empty lane is learned for each project, and a lane that has its files elsewhere stays unless the move pays.
 - **When it goes before the order.** The other machine must have room now and end the job at least a fifth sooner, and by more than 5 seconds. Reservations, `free`, `avoid`, `--on`, and what a machine may run always go first. A job doesn't wait for a faster machine that is full.
 
 `cfleet where run <lane> '<command>'` shows when the job would be done on each machine, and whether that was measured there, scaled from another machine or is a rough guess. `--json` has it as `finish`, `expect` and `basis`.
 
-Give a kind a name in the project's settings where the guess is too coarse or too fine, for example if one script does very different things. The same name in several projects is one kind:
+Give a kind a name in the project's settings where the guess is too coarse or too fine, for example if one script does very different things, or for targets such as `make film`, which count as `make`. The same name in several projects is one kind:
 
 ```toml
 [kinds]

@@ -121,7 +121,7 @@ impl Setup {
                     j.estimates.insert(name.clone(), e);
                 }
                 if self.aware {
-                    speed::inform(&log, &self.pool, &mut j);
+                    speed::inform(&log, &state.jobs, &self.pool, &mut j);
                 }
                 j.recent = history::built(&log, &j, history::MEMORY);
                 j.eligible.sort_by_key(|n| self.pool.machine[n].order);

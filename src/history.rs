@@ -118,6 +118,10 @@ pub fn estimate(log: &[Record], j: &Job, name: &str) -> Estimate {
     }
 }
 pub fn forecast(s: &State, pool: &Pool, j: &Job, name: &str) -> u64 {
+    start(s, pool, j, name).0
+}
+/// How long it waits there, and the cores that others keep busy by then.
+fn start(s: &State, pool: &Pool, j: &Job, name: &str) -> (u64, f64) {
     let m = &pool.machine[name];
     let at = now();
     let mut elapsed = s
@@ -152,6 +156,7 @@ pub fn forecast(s: &State, pool: &Pool, j: &Job, name: &str) -> u64 {
     }
     waiting.sort_by_key(|(o, _)| order(o));
     waiting.push((j, 0));
+    let mut cores = 0.;
     for (job, length) in waiting {
         let want = job.want.min(m.most.unwrap_or(m.threads)).min(m.threads);
         loop {
@@ -172,13 +177,14 @@ pub fn forecast(s: &State, pool: &Pool, j: &Job, name: &str) -> u64 {
                     && (!job.gpu
                         || on.iter().filter(|(_, _, o)| o.gpu).count() < m.gpu_slots as usize))
             {
+                cores = on.iter().map(|(_, _, o)| o.cores(name)).sum();
                 on.push((elapsed + length, want.min(free), job));
                 break;
             }
             elapsed = on.iter().map(|x| x.0).min().unwrap();
         }
     }
-    elapsed
+    (elapsed, cores)
 }
 pub fn placement(s: &State, pool: &Pool, j: &Job, reasons: &Map<String, String>) -> Value {
     let goes = s.choose(pool, j).map(|v| v.0);
@@ -188,10 +194,10 @@ pub fn placement(s: &State, pool: &Pool, j: &Job, reasons: &Map<String, String>)
         .iter()
         .map(|(n, m)| {
             let e = j.estimates.get(n);
+            let (wait, busy) = start(s, pool, j, n);
             let expect = e
                 .and_then(|e| e.expect.as_ref())
-                .map(|e| e.ms(s.busy(n, j)) as u64);
-            let wait = forecast(s, pool, j, n);
+                .map(|e| e.ms(busy) as u64);
             let can = j.eligible.contains(n);
             json!({"name":n,"can":can,"why":reasons.get(n),"enabled":m.enabled,
         "on":if m.ssh.is_none(){Some(true)}else{None},
@@ -200,7 +206,7 @@ pub fn placement(s: &State, pool: &Pool, j: &Job, reasons: &Map<String, String>)
         "waiting":s.jobs.iter().filter(|o|o.machine.is_none()&&o.eligible.contains(n)).count(),
         "usual":e.and_then(|e|e.usual_ms.map(|t|t.div_ceil(1000))),"jobs":e.map_or(0,|e|e.jobs),
         "expect":expect.map(|ms|ms.div_ceil(1000)),"basis":e.and_then(|e|e.expect.as_ref()).map(|e|e.basis),
-        "finish":expect.filter(|_|can).map(|ms|(wait+ms).div_ceil(1000)),
+        "finish":expect.filter(|_|can).map(|ms|wait.saturating_add(ms).div_ceil(1000)),
         "mine_until":s.mine.get(n).map(|h|h.until/1000),
         "avoid_until":s.avoid.get(&j.project).and_then(|v|v.get(n)).map(|h|h.until/1000)})
         })

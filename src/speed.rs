@@ -25,7 +25,8 @@ pub const WORTH_MS: f64 = 5_000.;
 /// Runs of a kind a machine gets before it counts as tried.
 const TRIED: usize = 3;
 
-type Command<'a> = (&'a str, &'a str);
+/// The project, the command and its kind, which a setting may tell apart.
+type Command<'a> = (&'a str, &'a str, &'a str);
 type Effects = Map<String, f64>;
 type Cells<'a> = Map<&'a str, Cell>;
 #[derive(Clone, Copy)]
@@ -116,11 +117,11 @@ pub struct Speeds<'a> {
     outside: Effects,
 }
 /// A script of a project's own is not that of another with the same name.
-fn kind(j: &Job) -> String {
-    if j.kind.contains('/') {
-        format!("{}:{}", j.project, j.kind)
+fn kind(project: &str, name: &str) -> String {
+    if name.contains('/') {
+        format!("{project}:{name}")
     } else {
-        j.kind.clone()
+        name.to_owned()
     }
 }
 fn command(j: &Job) -> Command<'_> {
@@ -129,7 +130,7 @@ fn command(j: &Job) -> Command<'_> {
     } else {
         &j.family
     };
-    (&j.project, name)
+    (&j.project, name, &j.kind)
 }
 fn median(mut v: Vec<f64>) -> Option<f64> {
     v.sort_by(f64::total_cmp);
@@ -201,8 +202,21 @@ fn slowdown(runs: &[Run], pool: &Pool) -> Effects {
     });
     each.collect()
 }
+/// The kind of each command that only ever had one. Older records name none.
+fn only_kinds(log: &[Record]) -> Map<(&str, &str), Option<&str>> {
+    let mut kinds = Map::new();
+    for r in log.iter().filter(|r| !r.job.kind.is_empty()) {
+        let (project, name, kind) = command(&r.job);
+        let only = kinds.entry((project, name)).or_insert(Some(kind));
+        if *only != Some(kind) {
+            *only = None
+        }
+    }
+    kinds
+}
 impl<'a> Speeds<'a> {
-    pub fn learn(log: &'a [Record], pool: &Pool) -> Self {
+    /// `live` are the jobs that run now: the ledger doesn't have them yet.
+    pub fn learn(log: &'a [Record], live: &[Job], pool: &Pool) -> Self {
         let at = now();
         let threads: Map<_, _> = pool
             .machine
@@ -222,6 +236,16 @@ impl<'a> Speeds<'a> {
             let of = changes.entry(machine).or_default();
             of.extend([(start, cores(r)), (end, -cores(r))]);
         }
+        for j in live.iter().filter(|j| !j.quick) {
+            let ended = |r: &&Record| r.job.id == j.id && r.job.attempt == j.attempt;
+            if let (Some(name), Some(start)) = (j.machine.as_deref(), j.started)
+                && !log.iter().rev().any(|r| ended(&r))
+            {
+                let of = changes.entry(name).or_default();
+                of.push((start, j.cores(name)))
+            }
+        }
+        let only = only_kinds(log);
         let busy: Map<_, _> = changes
             .into_iter()
             .map(|(n, v)| (n, Busy::new(v)))
@@ -240,23 +264,29 @@ impl<'a> Speeds<'a> {
             let jobs = (busy[machine].until(end) - busy[machine].until(start)) / r.run_ms as f64;
             let jobs = (jobs - cores(r)).max(0.);
             let threads = threads[machine];
-            let others = r.others.unwrap_or(jobs);
-            if r.others.is_some() && at.saturating_sub(r.ended) < 3_600_000 {
+            // No machine keeps more cores busy than it has. Threads may be fewer.
+            let seen = r.others.filter(|o| (0. ..=4096.).contains(o));
+            let others = seen.unwrap_or(jobs);
+            if seen.is_some() && at.saturating_sub(r.ended) < 3_600_000 {
                 beside
                     .entry(machine)
                     .or_default()
                     .push((others - jobs).max(0.) / threads)
             }
             if r.how == "passed" {
+                let (project, name, mut said) = command(&r.job);
+                if said.is_empty() {
+                    said = only.get(&(project, name)).copied().flatten().unwrap_or("")
+                }
                 runs.push(Run {
                     of: r,
                     machine,
-                    command: command(&r.job),
-                    kind: kind(&r.job),
+                    command: (project, name, said),
+                    kind: kind(project, said),
                     time: (r.run_ms.saturating_sub(r.paused_ms).max(100) as f64).ln(),
                     weight: 0.5f64.powf(at.saturating_sub(r.ended) as f64 / FADE),
                     cold,
-                    load: (others / threads).min(2.),
+                    load: (others / threads).clamp(0., 2.),
                 })
             }
         }
@@ -351,9 +381,11 @@ impl<'a> Speeds<'a> {
     }
     /// The logarithm of a run's time, alone and in a lane that has its files.
     fn time(&self, j: &Job, name: &str) -> Option<(f64, Basis)> {
-        let effects = self.effects(&kind(j));
+        let effects = self.effects(&kind(&j.project, &j.kind));
         let here = of(effects, name);
-        if let Some(cells) = self.cells.get(&command(j)) {
+        let (project, family, said) = command(j);
+        let cells = self.cells.get(&(project, family, said));
+        if let Some(cells) = cells.or_else(|| self.cells.get(&(project, family, ""))) {
             let others = cells.iter().filter(|(n, _)| **n != name);
             let (sum, weight) = others.fold((0., 0.), |(sum, weight), (n, c)| {
                 let time = c.time - of(effects, n) + here;
@@ -379,7 +411,7 @@ impl<'a> Speeds<'a> {
                     .collect(),
             )
         };
-        let asked = kind(j);
+        let asked = kind(&j.project, &j.kind);
         let same = |r: &Run| r.of.job.project == j.project && r.of.job.gpu == j.gpu;
         let base = like(&|r| same(r) && r.of.job.lane == j.lane)
             .or_else(|| like(&|r| same(r) && !asked.is_empty() && r.kind == asked))
@@ -392,7 +424,9 @@ impl<'a> Speeds<'a> {
             let v = self.runs.iter().rev().filter(|r| {
                 r.machine == name && r.cold == cold && !r.of.job.files.is_empty() && f(r)
             });
-            let times = v.take(10).map(|r| (r.of.send_ms + r.of.fetch_ms) as f64);
+            let times = v
+                .take(10)
+                .map(|r| r.of.send_ms.saturating_add(r.of.fetch_ms) as f64);
             median(times.collect())
         };
         usual(&|r| r.of.job.project == j.project)
@@ -407,16 +441,18 @@ impl<'a> Speeds<'a> {
         }
         let slows = of(&self.slows, name);
         time += slows * of(&self.outside, name);
-        Some(Expect {
+        let slows = slows / self.threads.get(name)?;
+        // The queue's state keeps this, and JSON has no other numbers.
+        (time.is_finite() && slows.is_finite()).then(|| Expect {
             run_ms: time.exp().min(1e12) as u64,
             travel_ms: self.travel(j, name, cold),
-            slows: slows / self.threads.get(name)?,
+            slows,
             basis,
         })
     }
     /// How often such work ran there, up to where it counts as tried.
     pub fn tried(&self, j: &Job, name: &str) -> usize {
-        let kind = kind(j);
+        let kind = kind(&j.project, &j.kind);
         if kind.is_empty() {
             return TRIED;
         }
@@ -427,11 +463,11 @@ impl<'a> Speeds<'a> {
     }
 }
 /// Fills in what a job's choice of machine rests on.
-pub fn inform(log: &[Record], pool: &Pool, j: &mut Job) {
+pub fn inform(log: &[Record], live: &[Job], pool: &Pool, j: &mut Job) {
     if !pool.by_speed || j.quick || j.eligible.len() < 2 {
         return;
     }
-    let speeds = Speeds::learn(log, pool);
+    let speeds = Speeds::learn(log, live, pool);
     for name in j.eligible.clone() {
         let expect = speeds.expect(j, &name);
         let tried = speeds.tried(j, &name);
@@ -482,7 +518,7 @@ mod tests {
     }
     /// How many times as long it is expected to take on `a` as on `b`.
     fn ratio(log: &[Record], pool: &Pool, command: &str, kind: &str) -> f64 {
-        let speeds = Speeds::learn(log, pool);
+        let speeds = Speeds::learn(log, &[], pool);
         let j = ran(command, kind, "a", 1., 0.).job;
         let ms = |n| speeds.expect(&j, n).unwrap().ms(0.);
         ms("a") / ms("b")
@@ -522,7 +558,9 @@ mod tests {
         let seen = ratio(&log, &p, "new", "x");
         assert!((0.9..1.15).contains(&seen), "{seen}");
         // What is running there now counts again.
-        let e = Speeds::learn(&log, &p).expect(&log[0].job, "a").unwrap();
+        let e = Speeds::learn(&log, &[], &p)
+            .expect(&log[0].job, "a")
+            .unwrap();
         let more = e.ms(6.) / e.ms(0.);
         assert!((1.5..2.).contains(&more), "{more}");
         // So does what isn't a job, if it was there within the hour.
@@ -548,8 +586,118 @@ mod tests {
             r
         };
         let log = [run(1), run(2)];
-        let speeds = Speeds::learn(&log, &pool(""));
+        let speeds = Speeds::learn(&log, &[], &pool(""));
         assert!(speeds.runs.iter().all(|r| (r.load - 0.5).abs() < 0.01));
+    }
+    #[test]
+    fn jobs_that_still_run_count_once() {
+        // A short job ended beside one that keeps four cores busy and goes on.
+        let mut short = ran("x", "x", "a", 0.1, 4.);
+        short.job.id = "short".into();
+        let long = Job {
+            id: "long".into(),
+            machine: Some("a".into()),
+            started: Some(now() - 600_000),
+            want: 4,
+            ..Default::default()
+        };
+        let log = [short];
+        let outside = |live: &[Job]| of(&Speeds::learn(&log, live, &pool("")).outside, "a");
+        assert!(outside(&[]) > 0.4);
+        assert!(outside(std::slice::from_ref(&long)) < 0.01);
+        // Once the ledger has it, it isn't taken off twice.
+        let mut ended = ran("y", "y", "a", 6., 0.);
+        ended.job = long.clone();
+        let both = [log[0].clone(), ended];
+        let found = of(&Speeds::learn(&both, &[long], &pool("")).outside, "a");
+        assert!(found > 0.2, "{found}");
+    }
+    #[test]
+    fn kinds_of_the_same_command_are_told_apart() {
+        let runs = |kinds: [&str; 2]| -> Vec<_> {
+            let [one, two] = kinds;
+            let each = [
+                (one, "a", 1.),
+                (one, "b", 9.),
+                (two, "a", 9.),
+                (two, "b", 1.),
+            ];
+            let all = (0..5).flat_map(|_| each);
+            all.map(|(kind, name, times)| ran("x", kind, name, times, 0.))
+                .collect()
+        };
+        let log = runs(["one", "two"]);
+        assert!(ratio(&log, &pool(""), "x", "one") < 0.3);
+        assert!(ratio(&log, &pool(""), "x", "two") > 3.);
+        // Records of an older version go with the only kind there is, or are
+        // better than nothing.
+        let mut log = runs(["", ""]);
+        log.retain(|r| (r.run_ms > 100_000) == (r.job.machine.as_deref() == Some("a")));
+        assert!(ratio(&log, &pool(""), "x", "one") > 2.);
+        log.push(ran("x", "one", "b", 1., 0.));
+        assert!(ratio(&log, &pool(""), "x", "one") > 2.);
+    }
+    #[test]
+    fn nonsense_in_the_ledger_stays_out_of_the_state() {
+        for others in [-1e308, 1e308, f64::NAN, f64::INFINITY] {
+            let mut log = vec![];
+            for (n, bad) in [0., others, others, 1.].into_iter().enumerate() {
+                let mut r = ran("x", "x", "a", 1. + n as f64, bad);
+                r.send_ms = u64::MAX;
+                r.fetch_ms = 10;
+                r.cpu_ms = [0, u64::MAX][n % 2];
+                r.job.files = "sent".into();
+                log.push(r);
+            }
+            let p = pool("");
+            let speeds = Speeds::learn(&log, &[], &p);
+            for name in ["a", "b"] {
+                let e = speeds.expect(&log[0].job, name).unwrap();
+                assert!(
+                    e.slows.is_finite() && e.ms(8.).is_finite(),
+                    "{others} {e:?}"
+                );
+                let kept = serde_json::to_vec(&e).unwrap();
+                serde_json::from_slice::<Expect>(&kept).unwrap();
+            }
+        }
+    }
+    #[test]
+    fn a_fifth_sooner_is_enough_and_a_wait_empties_the_machine() {
+        let p = pool("");
+        let takes = |run_ms| history::Estimate {
+            cores: 4.,
+            expect: Some(Expect {
+                run_ms,
+                travel_ms: 0,
+                slows: 0.1,
+                basis: Basis::Measured,
+            }),
+            ..Default::default()
+        };
+        let job = |a, b| Job {
+            id: "new".into(),
+            eligible: vec!["a".into(), "b".into()],
+            want: 4,
+            estimates: [("a".into(), takes(a)), ("b".into(), takes(b))].into(),
+            ..Default::default()
+        };
+        let goes = |b| State::default().choose(&p, &job(100_000, b)).unwrap().0;
+        assert_eq!((goes(80_000), goes(80_001)), ("b".into(), "a".into()));
+        // By the time the one that fills `a` has ended, it slows nothing.
+        let mut long = job(400_000, 400_000);
+        long.id = "long".into();
+        long.machine = Some("a".into());
+        long.started = Some(now());
+        long.threads = 8;
+        let s = State {
+            jobs: vec![long],
+            ..Default::default()
+        };
+        let plan = history::placement(&s, &p, &job(100_000, 100_000), &Map::new());
+        let a = &plan["machines"][0];
+        assert_eq!(a["expect"], 100);
+        assert!((499..=501).contains(&a["finish"].as_u64().unwrap()), "{a}");
     }
     #[test]
     fn a_speed_said_by_hand_is_where_it_starts() {
@@ -569,7 +717,7 @@ mod tests {
             }
         }
         let p = pool("");
-        let speeds = Speeds::learn(&log, &p);
+        let speeds = Speeds::learn(&log, &[], &p);
         let mut j = log[0].job.clone();
         let warm = speeds.expect(&j, "a").unwrap().run_ms as f64;
         j.lane = "new".into();
