@@ -1,6 +1,14 @@
 // Admission and interruption checks run on the machine doing the work.
 use crate::*;
-use std::{os::unix::process::CommandExt, process::Stdio, time::Instant};
+use std::{
+    os::unix::process::CommandExt,
+    process::Stdio,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 #[derive(Default, Clone, Serialize, Deserialize, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
@@ -64,18 +72,50 @@ pub struct Reading {
     pub playing: bool,
     pub unavailable: bool,
 }
-pub fn capture(cmd: &str, args: &[&str]) -> String {
+/// The longest that one question to the system may take.
+const PROBE: Duration = Duration::from_secs(10);
+/// What the command says. None: it failed, or took too long.
+fn ask(cmd: &str, args: &[&str]) -> Option<String> {
+    ask_within(PROBE, cmd, args)
+}
+fn ask_within(limit: Duration, cmd: &str, args: &[&str]) -> Option<String> {
+    use std::io::Read;
     // Several of these are in /usr/sbin, which a scheduled job's PATH may lack.
     let mut path = env::var_os("PATH").unwrap_or_default();
     path.push(":/usr/bin:/bin:/usr/sbin:/sbin:/usr/lib/wsl/lib");
-    Command::new(cmd)
+    let start = Instant::now();
+    let mut child = Command::new(cmd)
         .env("PATH", path)
         .args(args)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut text = vec![];
+        let _ = tx.send(out.read_to_end(&mut text).map(|_| text));
+    });
+    let text = rx.recv_timeout(limit);
+    // It closes its output just before it ends.
+    let mut nap = Duration::from_micros(200);
+    while text.is_ok() && start.elapsed() < limit {
+        if let Some(status) = child.try_wait().ok()? {
+            let text = text.ok()?.ok().filter(|_| status.success())?;
+            return Some(String::from_utf8_lossy(&text).into_owned());
+        }
+        thread::sleep(nap);
+        nap = (nap * 2).min(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    // One that hangs in the system can't even be killed.
+    thread::spawn(move || child.wait());
+    None
+}
+pub fn capture(cmd: &str, args: &[&str]) -> String {
+    ask(cmd, args).unwrap_or_default()
 }
 fn number(s: &str, needle: &str) -> u64 {
     s.split_once(needle)
@@ -126,44 +166,64 @@ pub fn code(why: &str) -> &'static str {
     }
 }
 impl Reading {
+    /// Before the first answer: on a Mac, as if on battery and in use.
+    fn unknown(os: &str) -> Self {
+        let mac = os == "macos";
+        Self {
+            battery: mac,
+            idle: if mac { 0 } else { u64::MAX },
+            ..Default::default()
+        }
+    }
     pub fn observe(l: &Limits) -> Self {
-        Self::sample(l, env::consts::OS, Path::new("/"), capture)
+        Self::unknown(env::consts::OS).next(l)
+    }
+    /// The next reading. What the system doesn't answer stays as it was.
+    fn next(&self, l: &Limits) -> Self {
+        self.sample(l, env::consts::OS, Path::new("/"), ask)
     }
     // Keep the source of OS data replaceable without adding a production
     // environment override for power or activity checks.
     fn sample(
+        &self,
         l: &Limits,
         os: &str,
         root: &Path,
-        capture: impl Fn(&str, &[&str]) -> String,
+        ask: impl Fn(&str, &[&str]) -> Option<String>,
     ) -> Self {
-        let mut r = Self {
-            idle: u64::MAX,
-            ..Default::default()
-        };
+        let mut r = self.clone();
         if os == "macos" {
-            r.battery = !capture("pmset", &["-g", "batt"]).contains("AC Power");
-            r.idle = number(
-                &capture("ioreg", &["-c", "IOHIDSystem", "-d", "4"]),
-                "HIDIdleTime",
-            ) / 1_000_000_000;
-            r.lid = capture("ioreg", &["-r", "-k", "AppleClamshellState", "-d", "1"])
-                .contains("\"AppleClamshellState\" = Yes");
-            r.heat = capture(
+            if let Some(s) = ask("pmset", &["-g", "batt"]) {
+                r.battery = !s.contains("AC Power")
+            }
+            if let Some(s) = ask("ioreg", &["-c", "IOHIDSystem", "-d", "4"]) {
+                r.idle = number(&s, "HIDIdleTime") / 1_000_000_000
+            }
+            if let Some(s) = ask("ioreg", &["-r", "-k", "AppleClamshellState", "-d", "1"]) {
+                r.lid = s.contains("\"AppleClamshellState\" = Yes")
+            }
+            if let Some(s) = ask(
                 "notifyutil",
                 &["-g", "com.apple.system.thermalpressurelevel"],
-            )
-            .split_whitespace()
-            .last()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-            if l.min_memory_percent > 0 {
-                r.memory = number(&capture("memory_pressure", &["-Q"]), "free percentage") as u32
+            ) {
+                r.heat = s
+                    .split_whitespace()
+                    .last()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0)
+            }
+            if l.min_memory_percent > 0
+                && let Some(s) = ask("memory_pressure", &["-Q"])
+            {
+                r.memory = number(&s, "free percentage") as u32
             }
             if l.max_restarts.is_some() {
-                r.boot = number(&capture("sysctl", &["-n", "kern.boottime"]), "sec =");
-                let driver = capture("ioreg", &["-r", "-c", "AGXAccelerator", "-d", "1", "-w0"]);
-                r.restarts = number(&driver, "recoveryCount") as u32;
+                if let Some(s) = ask("sysctl", &["-n", "kern.boottime"]) {
+                    r.boot = number(&s, "sec =")
+                }
+                if let Some(s) = ask("ioreg", &["-r", "-c", "AGXAccelerator", "-d", "1", "-w0"]) {
+                    r.restarts = number(&s, "recoveryCount") as u32
+                }
             }
         } else if l.min_memory_percent > 0 {
             let info = fs::read_to_string(root.join("proc/meminfo")).unwrap_or_default();
@@ -178,8 +238,10 @@ impl Reading {
                 .is_some_and(|d| d.as_secs() < 30);
             r.unavailable = !recent || !fs::read_to_string(file).is_ok_and(|s| s.trim() == "idle");
         }
-        if l.min_disk_gb > 0 {
-            r.disk = capture("df", &["-Pk", "."])
+        if l.min_disk_gb > 0
+            && let Some(s) = ask("df", &["-Pk", "."])
+        {
+            r.disk = s
                 .lines()
                 .nth(1)
                 .and_then(|line| line.split_whitespace().nth(3))
@@ -190,7 +252,7 @@ impl Reading {
         r
     }
 }
-#[derive(PartialEq, Debug)]
+#[derive(PartialEq, Debug, Clone, Copy)]
 pub enum Decision {
     Run,
     Wait(&'static str),
@@ -284,21 +346,17 @@ impl Monitor {
             observe: Instant::now(),
             rules,
             began: Instant::now(),
-            reading: Reading::default(),
+            reading: Reading::unknown(env::consts::OS),
             decision: Decision::Run,
             pause_since: None,
         })
     }
-    pub fn refresh(&mut self, free: bool, rank: u32) {
-        self.policy.free = free;
-        self.policy.rank = rank;
-    }
-    pub fn update(&mut self, running: bool) -> &Decision {
+    pub fn update(&mut self, running: bool) -> Decision {
         if Instant::now() >= self.next {
             // On macOS a reading starts several processes. Beside a running job
             // every three seconds is enough; the project's rule is asked each time.
             if Instant::now() >= self.observe {
-                self.reading = Reading::observe(&self.policy.limits);
+                self.reading = self.reading.next(&self.policy.limits);
                 self.observe = Instant::now() + Duration::from_secs(if running { 3 } else { 0 });
             }
             self.reading.playing = false;
@@ -354,7 +412,66 @@ impl Monitor {
             }
             self.next = Instant::now() + Duration::from_millis(850);
         }
-        &self.decision
+        self.decision
+    }
+}
+struct Latest {
+    free: bool,
+    rank: u32,
+    decision: Decision,
+    reading: Reading,
+}
+/// Looks after a running job on a thread of its own, so that a question the
+/// system is slow to answer delays no stop. The last answer counts until then.
+pub struct Watch {
+    latest: Arc<Mutex<Latest>>,
+    done: Arc<AtomicBool>,
+}
+impl Watch {
+    /// `also`: what else to look at now and then.
+    pub fn start(mut monitor: Monitor, mut also: impl FnMut() + Send + 'static) -> Self {
+        let latest = Arc::new(Mutex::new(Latest {
+            free: monitor.policy.free,
+            rank: monitor.policy.rank,
+            decision: monitor.decision,
+            reading: monitor.reading.clone(),
+        }));
+        let done = Arc::new(AtomicBool::new(false));
+        let (ours, end) = (latest.clone(), done.clone());
+        thread::spawn(move || {
+            while !end.load(Ordering::Relaxed) {
+                also();
+                {
+                    let l = ours.lock().unwrap();
+                    monitor.policy.free = l.free;
+                    monitor.policy.rank = l.rank;
+                }
+                let decision = monitor.update(true);
+                {
+                    let mut l = ours.lock().unwrap();
+                    l.decision = decision;
+                    l.reading = monitor.reading.clone();
+                }
+                thread::sleep(Duration::from_millis(80));
+            }
+        });
+        Self { latest, done }
+    }
+    pub fn refresh(&self, free: bool, rank: u32) {
+        let mut l = self.latest.lock().unwrap();
+        l.free = free;
+        l.rank = rank;
+    }
+    pub fn decision(&self) -> Decision {
+        self.latest.lock().unwrap().decision
+    }
+    pub fn reading(&self) -> Reading {
+        self.latest.lock().unwrap().reading.clone()
+    }
+}
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed)
     }
 }
 pub fn cpu_ticks() -> Option<(u64, u64)> {
@@ -566,8 +683,8 @@ mod tests {
             ..Default::default()
         };
         let sample = |power: &str, heat: &str| {
-            Reading::sample(&policy.limits, "macos", tmp.path(), |cmd, args| {
-                match (cmd,args) {
+            Reading::unknown("macos").sample(&policy.limits, "macos", tmp.path(), |cmd, args| {
+                Some(match (cmd,args) {
                 ("ioreg",["-r","-c","AGXAccelerator","-d","1","-w0"])=>r#""recoveryCount"=1"#,
                 ("pmset",["-g","batt"]) => power,
                 ("ioreg",["-c","IOHIDSystem","-d","4"]) => r#""HIDIdleTime" = 720345600000"#,
@@ -577,7 +694,7 @@ mod tests {
                 ("sysctl",["-n","kern.boottime"]) => "{ sec = 100, usec = 42 }",
                 ("df",["-Pk","."]) => "Filesystem 1024-blocks Used Available Capacity Mounted on\nfixture 10485760 2097152 8388608 20% /",
                 _=>panic!("unexpected {cmd} {args:?}")
-            }.into()
+            }.into())
             })
         };
         let on_battery = sample("Now drawing from 'Battery Power'", "level 0");
@@ -599,6 +716,31 @@ mod tests {
         assert_eq!(policy.decide(&on_battery, false), Wait(CHARGER));
         assert_eq!(policy.decide(&hot, true), Wait("thermal pressure"));
         assert_eq!(policy.decide(&normal, false), Run);
+        // What gets no answer stays as it was, and is at first the worst.
+        let silent = |r: &Reading| r.sample(&policy.limits, "macos", tmp.path(), |_, _| None);
+        assert_eq!(policy.decide(&silent(&normal), false), Run);
+        assert_eq!(policy.decide(&silent(&hot), true), Wait("thermal pressure"));
+        assert_eq!(
+            policy.decide(&silent(&Reading::unknown("macos")), false),
+            Wait(CHARGER)
+        );
+    }
+    #[test]
+    fn a_question_that_hangs_is_given_up() {
+        let brief = Duration::from_millis(300);
+        let start = Instant::now();
+        assert_eq!(ask_within(brief, "sleep", &["30"]), None);
+        // It closes its output and goes on.
+        assert_eq!(
+            ask_within(brief, "sh", &["-c", "echo a; exec >&-; sleep 30"]),
+            None
+        );
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_eq!(ask("sh", &["-c", "echo a"]).as_deref(), Some("a\n"));
+        assert_eq!(ask("sh", &["-c", "echo a; exit 1"]), None);
+        // More than a pipe holds.
+        let long = ask("sh", &["-c", "yes | head -c 300000"]).unwrap();
+        assert_eq!(long.len(), 300_000);
     }
 
     #[test]
@@ -621,7 +763,7 @@ mod tests {
             ..Default::default()
         };
         let sample = || {
-            Reading::sample(&policy.limits, "linux", tmp.path(), |cmd, _| {
+            Reading::unknown("linux").sample(&policy.limits, "linux", tmp.path(), |cmd, _| {
                 panic!("unexpected {cmd}")
             })
         };

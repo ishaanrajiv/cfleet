@@ -221,7 +221,7 @@ enum Action {
     #[command(hide = true, name = "__ticket")]
     Ticket,
     #[command(hide = true, name = "__reap")]
-    Reap { leader: i32 },
+    Reap { leader: i32, key: Option<String> },
     #[command(hide = true, name = "__reserve")]
     Reserve,
     #[command(hide = true, name = "__transfer")]
@@ -616,8 +616,8 @@ fn entry() -> Result<i32> {
     if matches!(action, Action::Check) {
         return handoff::check_worker();
     }
-    if let Action::Reap { leader } = action {
-        process::reap(leader);
+    if let Action::Reap { leader, key } = action {
+        process::reap(leader, key.as_deref());
         return Ok(0);
     }
     if matches!(action, Action::Reserve) {

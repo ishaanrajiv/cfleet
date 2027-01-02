@@ -15,6 +15,14 @@ Use builds of one version on all sides. `cfleet` sends its own build to the othe
 - `cfleet failed` also shows the output of a job that had to wait for a machine's owner first.
 - `/api/v1/events` no longer misses a job that ended just as the ledger was shortened.
 - `ledger`, `mine` and `here` read the ledger before or after they have the queue to themselves. With a long one, all other jobs waited meanwhile.
+- A job stops in time also while the system is slow to answer cfleet's questions about power, heat, memory or disk. Such a question could hold up the stop for so long that the job was already running somewhere else. Each now has 10 seconds, and without an answer the last one counts.
+- Stopping a job also ends what it started in a session of its own if the worker is killed or the parents of that process have ended. On a Mac this doesn't find the system's own programs without parents, such as `/bin/sleep`. A server that a job leaves behind when it ends by itself stays, as before.
+- If the process that waits for a job is killed just as the job ends, `cfleet fetch` still gets the results.
+- `cfleet fetch` collects what it can when one of several results isn't there yet, and older results don't replace those of a later job.
+- `--fetch all` returns nothing for an attempt that never began. It could bring back the files of an earlier job.
+- A job that removes its `out/` keeps its exit code. It ended with 1, and its results could never be collected.
+- The CPU time and memory in the ledger are the job's alone. cfleet's own questions to the system were counted too.
+- The API gives a Mac's CPU use from the first answer on. It was sometimes empty.
 
 ## 0.5.0 (2027-01-02)
 

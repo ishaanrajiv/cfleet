@@ -4125,3 +4125,184 @@ fn a_job_cannot_tell_that_its_output_is_kept() {
     ));
     assert!(begun.elapsed() < Duration::from_secs(20));
 }
+
+fn lives(pid: &str) -> bool {
+    let pid = pid.trim().parse().unwrap();
+    assert!(pid > 1);
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+/// Starts `sleep` in a session of its own, and writes down its process.
+const APART: &str = r#"apart() { perl -MPOSIX -e 'POSIX::setsid(); open F, ">$ENV{LAB}/$ARGV[0].new"; print F $$; close F; rename "$ENV{LAB}/$ARGV[0].new", "$ENV{LAB}/$ARGV[0]"; close STDOUT; close STDERR; exec "sleep", "90"' $1; }
+"#;
+#[test]
+fn a_slow_answer_from_the_system_delays_no_stop() {
+    let l = Lab::new();
+    let cfg = l.dir.join("state/machines.toml");
+    let text = fs::read_to_string(&cfg).unwrap();
+    fs::write(&cfg, text + "[machine.local.limits]\nmin_disk_gb = 1\n").unwrap();
+    let df = l.dir.join("bin/df");
+    fs::write(
+        &df,
+        "#!/bin/sh
+if test -e $LAB/running; then touch $LAB/asked; exec sleep 30; fi
+echo Filesystem; echo 'fixture 99999999 1 99999998 1% /'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&df, fs::Permissions::from_mode(0o700)).unwrap();
+    let job = l.start(&["run", "a", "touch $LAB/running; sleep 40"]);
+    l.until(|| l.dir.join("asked").exists());
+    unsafe { libc::kill(job.0.id() as i32, libc::SIGTERM) };
+    let start = Instant::now();
+    assert_eq!(job.code(), 143);
+    assert!(start.elapsed() < Duration::from_secs(8));
+}
+#[test]
+fn nothing_outlives_a_killed_worker() {
+    let l = Lab::new();
+    // The second has lost its parents. Only its environment tells whose it is,
+    // and macOS doesn't show that of its own programs.
+    let job = l.start(&[
+        "run",
+        "a",
+        &format!(
+            "{APART}apart child & (apart orphan &)
+until test -s $LAB/child && test -s $LAB/orphan; do sleep .05; done
+echo $PPID > $LAB/worker; touch $LAB/running; sleep 40"
+        ),
+    ]);
+    l.until(|| l.dir.join("running").exists());
+    let pid = |name: &str| fs::read_to_string(l.dir.join(name)).unwrap();
+    let (child, orphan) = (pid("child"), pid("orphan"));
+    assert!(lives(&child) && lives(&orphan));
+    unsafe { libc::kill(pid("worker").trim().parse().unwrap(), libc::SIGKILL) };
+    l.until(|| !lives(&child));
+    if cfg!(target_os = "linux") {
+        l.until(|| !lives(&orphan));
+    } else {
+        unsafe { libc::kill(orphan.trim().parse().unwrap(), libc::SIGKILL) };
+    }
+    drop(job);
+}
+#[test]
+fn a_server_may_stay_after_its_job_but_not_after_a_stop() {
+    let l = Lab::new();
+    let server = |then: &str| {
+        // With a shell between them that is still there when the job ends.
+        format!(
+            "{APART}({{ apart server; true; }} &); until test -s $LAB/server; do sleep .05; done; {then}"
+        )
+    };
+    l.ok(&["run", "a", &server("true")]);
+    let pid = fs::read_to_string(l.dir.join("server")).unwrap();
+    assert!(lives(&pid));
+    unsafe { libc::kill(pid.trim().parse().unwrap(), libc::SIGKILL) };
+    if cfg!(target_os = "linux") {
+        fs::remove_file(l.dir.join("server")).unwrap();
+        let job = l.start(&["run", "a", &server("touch $LAB/running; sleep 40")]);
+        l.until(|| l.dir.join("running").exists());
+        let pid = fs::read_to_string(l.dir.join("server")).unwrap();
+        assert!(lives(&pid));
+        unsafe { libc::kill(job.0.id() as i32, libc::SIGTERM) };
+        assert_eq!(job.code(), 143);
+        l.until(|| !lives(&pid));
+    }
+}
+#[test]
+fn a_job_is_not_charged_for_cfleets_own_questions() {
+    let l = Lab::new();
+    // Asked about once a second while the job sleeps.
+    fs::write(
+        l.project.join("cfleet.toml"),
+        "name='work'\nlinux='.'\nplaying='i=0; while test $i -lt 60000; do i=$((i+1)); done; false'\n",
+    )
+    .unwrap();
+    l.ok(&["run", "a", "sleep 3"]);
+    let log = fs::read_to_string(l.dir.join("state/jobs.jsonl")).unwrap();
+    let job: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    let used = job["cpu_ms"].as_u64().unwrap();
+    assert!(used < 60, "{used} ms of CPU time for a sleep");
+}
+#[test]
+fn a_removed_output_folder_keeps_the_exit_code() {
+    let l = Lab::new();
+    assert_eq!(l.start(&["run", "a", "rm -rf out; exit 42"]).code(), 42);
+    assert_eq!(
+        fs::read_dir(l.dir.join("state/pending")).unwrap().count(),
+        0
+    );
+    l.ok(&["run", "a", "rm -rf out"]);
+}
+#[test]
+fn a_job_that_has_not_begun_returns_nothing() {
+    let l = Lab::new();
+    l.ok(&["run", "a", "echo old > out/data"]);
+    fs::remove_dir_all(l.project.join("out")).unwrap();
+    let file = l.dir.join("activity");
+    fs::write(&file, "game").unwrap();
+    let cfg = l.dir.join("state/machines.toml");
+    let text = fs::read_to_string(&cfg).unwrap();
+    fs::write(
+        &cfg,
+        format!("{text}[machine.local.limits]\nactivity_file = {file:?}\n"),
+    )
+    .unwrap();
+    let job = l.start(&["run", "a", "--fetch", "all", "true"]);
+    let state = || fs::read_to_string(l.dir.join("state/state.json")).unwrap();
+    l.until(|| {
+        let state: Value = serde_json::from_str(&state()).unwrap();
+        state["jobs"][0]["idle"].as_u64() > Some(0)
+    });
+    assert!(!l.project.join("out/a/data").exists());
+    drop(job);
+}
+#[test]
+fn results_outlive_the_process_that_waited_for_them() {
+    let l = Lab::new();
+    l.worker();
+    let fetch = || l.cmd(&["fetch", "a"]).output().unwrap();
+    let said = |o: &Output| String::from_utf8_lossy(&o.stderr).into_owned();
+    // While it waits, nobody else may take them.
+    let job = l.start(&["run", "a", "touch $LAB/running; sleep 40"]);
+    l.until(|| l.dir.join("running").exists());
+    let o = fetch();
+    assert!(!o.status.success() && said(&o).contains("still running"));
+    unsafe { libc::kill(job.0.id() as i32, libc::SIGTERM) };
+    assert_eq!(job.code(), 143);
+    // Killed just as the command ends. Should the worker see it first, the
+    // command counts as stopped and there is nothing to fetch: try again.
+    let fetched = (0..5).any(|_| {
+        let mut job = l.start(&[
+            "run",
+            "a",
+            "echo done > out/data; until test -s $LAB/caller; do sleep .05; done; kill -9 $(cat $LAB/caller)",
+        ]);
+        fs::write(l.dir.join("caller"), job.0.id().to_string()).unwrap();
+        assert!(!job.0.wait().unwrap().success());
+        fs::remove_file(l.dir.join("caller")).unwrap();
+        let mut o = fetch();
+        l.until(|| {
+            o.status.success() || {
+                o = fetch();
+                false
+            }
+        });
+        String::from_utf8_lossy(&o.stdout).contains("passed")
+    });
+    assert!(fetched);
+    let data = l.project.join("out/a/data");
+    assert_eq!(fs::read_to_string(data).unwrap(), "done\n");
+}
+#[test]
+fn late_results_do_not_replace_those_of_a_later_job() {
+    let l = Lab::new();
+    l.worker();
+    let block = l.dir.join("block-fetch");
+    fs::write(&block, "").unwrap();
+    let old = "echo old | tee out/data out/log";
+    assert_eq!(l.start(&["run", "a", old]).code(), 252);
+    fs::remove_file(&block).unwrap();
+    l.ok(&["run", "a", "echo new > out/data"]);
+    l.ok(&["fetch", "a"]);
+    let read = |name| fs::read_to_string(l.project.join("out/a").join(name)).unwrap();
+    assert_eq!((&*read("data"), &*read("log")), ("new\n", "old\n"));
+}
