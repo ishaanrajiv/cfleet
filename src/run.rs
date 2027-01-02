@@ -610,6 +610,7 @@ impl Work<'_> {
                     lane: j.lane.clone(),
                     machine: name.clone(),
                     started: start,
+                    root: Some(self.root.to_owned()),
                 };
                 mkdir(&self.home.join("pending"))?;
                 save(&receipt.path(self.home), &receipt)?;
@@ -798,9 +799,10 @@ pub fn task(
             &t.lane,
             &[],
             &stage,
+            true,
         )?
     } else {
-        files::snapshot(home, &root, &project, &t.lane, &t.also, &stage)?
+        files::snapshot(home, &root, &project, &t.lane, &t.also, &stage, true)?
     };
     j.files = files::hash(&serde_json::to_vec(&inputs)?);
     for rel in inputs.keys() {

@@ -321,6 +321,8 @@ fn safe_link(rel: &Path, link: &Path) -> bool {
     true
 }
 /// Lays out a lane's inputs in a new folder. Returns what each path holds.
+/// `own`: nobody but cfleet sees the folder, so its files may be links to the
+/// kept copies. Whoever edits one would change what later jobs get.
 pub fn snapshot(
     home: &Path,
     root: &Path,
@@ -328,6 +330,7 @@ pub fn snapshot(
     lane: &str,
     also: &[String],
     dest: &Path,
+    own: bool,
 ) -> Result<Map<PathBuf, String>> {
     valid(lane)?;
     let parent = dest
@@ -341,7 +344,7 @@ pub fn snapshot(
         "{} already exists. Delete it or name a new folder",
         dest.display()
     );
-    let mut store = Store::open(home, root, parent.starts_with(home.canonicalize()?))?;
+    let mut store = Store::open(home, root, own)?;
     let tmp = tempfile::tempdir_in(&parent)?;
     if let Some(paths) = p.lanes.get(lane) {
         // A declared empty lane always means HEAD, even with --also.
@@ -489,8 +492,16 @@ pub struct Receipt {
     pub machine: String,
     pub key: String,
     pub started: u64,
+    /// The checkout that asked. Older receipts don't say.
+    #[serde(default)]
+    pub root: Option<PathBuf>,
 }
 impl Receipt {
+    /// The other checkout these results are for, unless that one is gone.
+    fn elsewhere(&self, root: &Path) -> Option<&Path> {
+        let asked = self.root.as_deref()?;
+        (asked != root && asked.is_dir()).then_some(asked)
+    }
     pub fn outcome(&self, home: &Path, machine: &Machine) -> Option<worker::End> {
         valid(&self.key).ok()?;
         let bytes = if let Some(host) = &machine.ssh {
@@ -596,6 +607,7 @@ pub fn fetch(home: &Path, pool: &Pool, root: &Path, project: &str, lane: &str) -
     let dir = home.join("pending");
     mkdir(&dir)?;
     let mut n = 0;
+    let mut others = vec![];
     for item in fs::read_dir(dir)? {
         let path = item?.path();
         if path
@@ -608,11 +620,22 @@ pub fn fetch(home: &Path, pool: &Pool, root: &Path, project: &str, lane: &str) -
         }
         let r: Receipt = serde_json::from_reader(fs::File::open(path)?)?;
         if r.project == project && r.lane == lane {
+            if let Some(other) = r.elsewhere(root) {
+                others.push(other.display().to_string());
+                continue;
+            }
             let end = r.get(home, pool, root)?;
             println!("{}: {} ({})", r.key, end.how, end.code);
             n += 1;
         }
     }
+    others.sort_unstable();
+    others.dedup();
+    ensure!(
+        n > 0 || others.is_empty(),
+        "the pending results of {project}/{lane} belong to another checkout. Fetch them in {}",
+        others.join(" or ")
+    );
     ensure!(n > 0, "no pending results for {project}/{lane}");
     Ok(())
 }
@@ -653,6 +676,30 @@ pub fn seed(mirrors: &Path, dir: &Path, prefix: &str, seed: &str) -> Result<()> 
     }
     Ok(())
 }
+/// The rule for rsync that protects a path, or with `below` a folder and all in
+/// it. `wild`: `*` and `?` mean what they do in `skip`, where `*` stays within a
+/// name however many there are.
+fn protect(path: &str, wild: bool, below: bool) -> String {
+    // Only in a pattern does rsync take a backslash for more than itself.
+    let pattern = below || path.contains(['*', '?', '[']);
+    let mut rule = String::from("--filter=P /");
+    let mut star = false;
+    for c in path.chars() {
+        let again = star && c == '*';
+        star = wild && c == '*';
+        if again && wild {
+            continue;
+        }
+        if c == '[' || c == '\\' && pattern || "*?".contains(c) && !wild {
+            rule.push('\\')
+        }
+        rule.push(c)
+    }
+    if below {
+        rule.push_str("/***")
+    }
+    rule
+}
 /// Makes the mirror match the inputs. `keep`: paths of the project that are never
 /// sent, so what the machine has there is its own.
 pub fn apply(from: &Path, to: &Path, seed: Option<&str>, keep: &[String]) -> Result<()> {
@@ -666,7 +713,6 @@ pub fn apply(from: &Path, to: &Path, seed: Option<&str>, keep: &[String]) -> Res
         c.arg(format!("--filter=P {name}/***"));
     }
     c.arg("--filter=P /target/***");
-    let plain = |s: &str| !s.is_empty() && !s.contains(['*', '?', '[', '\n', '\\']);
     for item in WalkDir::new(to).into_iter().filter_entry(|e| {
         e.file_type().is_dir()
             && (e.depth() == 0 || !MADE.iter().any(|n| e.file_name().to_str() == Some(n)))
@@ -674,19 +720,15 @@ pub fn apply(from: &Path, to: &Path, seed: Option<&str>, keep: &[String]) -> Res
         let e = item?;
         if e.file_name() == "target" && e.path().join("CACHEDIR.TAG").exists() {
             let rel = e.path().strip_prefix(to)?.to_string_lossy();
-            if plain(&rel) {
-                c.arg(format!("--filter=P /{rel}/***"));
-            }
+            c.arg(protect(&rel, false, true));
         }
     }
-    for path in keep
-        .iter()
-        .map(|s| s.trim_matches('/'))
-        // rsync reads `*` and `?` as `skip` does.
-        .filter(|s| plain(&s.replace(['*', '?'], "x")))
-    {
-        c.arg(format!("--filter=P /{path}"))
-            .arg(format!("--filter=P /{path}/***"));
+    for path in keep.iter().map(|s| s.trim_matches('/')) {
+        if path.is_empty() {
+            continue;
+        }
+        c.arg(protect(path, true, false))
+            .arg(protect(path, true, true));
     }
     if let Some(s) = seed {
         safe_folder(s)?;
@@ -784,6 +826,36 @@ fn on_disk(m: &fs::Metadata) -> u64 {
     m.blocks() * 512
 }
 
+/// What tells this folder from another that has its name later. None where the
+/// file system doesn't keep when a folder was made.
+fn identity(dir: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = dir.symlink_metadata().ok().filter(|m| m.is_dir())?;
+    let made = m.created().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some(format!("{}:{}:{}", m.dev(), m.ino(), made.as_nanos()))
+}
+/// The lock of a folder that jobs run in, however it was named.
+pub fn folder_lock(base: &Path, dir: &Path) -> Result<String> {
+    let real = match dir.canonicalize() {
+        Ok(real) => real,
+        // The lane is new.
+        Err(_) => dir
+            .parent()
+            .context("no parent")?
+            .canonicalize()?
+            .join(dir.file_name().context("no name")?),
+    };
+    if let Ok(own) = base.join("mirrors").canonicalize()
+        && let Ok(rest) = real.strip_prefix(own)
+        && let Some(lane) = rest.iter().next().and_then(|n| n.to_str())
+    {
+        return Ok(lane.to_owned());
+    }
+    let user = PathBuf::from(env::var_os("HOME").context("no HOME")?).canonicalize()?;
+    let name = real.strip_prefix(&user).unwrap_or(&real);
+    Ok(hash(name.as_os_str().as_encoded_bytes()))
+}
+
 // Only private mirrors with a usage marker are eligible. Never evict receipts,
 // results, or directories a user supplied to the low-level queue.
 pub fn prune(
@@ -795,8 +867,14 @@ pub fn prune(
 ) -> Result<()> {
     let marks = base.join("usage");
     mkdir(&marks)?;
-    // The mark says where the lane is, if it isn't under mirrors/.
-    let place = elsewhere.map_or(&[][..], |p| p.as_os_str().as_encoded_bytes());
+    // The mark says where the lane is, if it isn't under mirrors/, and which
+    // folder that was. The user may have put another in its place since.
+    let mut place = vec![];
+    if let Some(dir) = elsewhere {
+        place.extend(dir.as_os_str().as_encoded_bytes());
+        place.push(b'\n');
+        place.extend(identity(dir).unwrap_or_default().bytes())
+    }
     fs::write(marks.join(keep), place)?;
     if budget == 0 && min_disk_gb == 0 {
         return Ok(());
@@ -811,19 +889,26 @@ pub fn prune(
         if name.len() != 41 || !name.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
             continue;
         }
-        let place = fs::read_to_string(item.path())?;
-        let (dir, lock) = match Path::new(&place) {
-            p if p.is_absolute() => {
-                let home = PathBuf::from(env::var_os("HOME").context("no HOME")?);
-                let Ok(folder) = p.strip_prefix(&home) else {
-                    continue;
-                };
-                let lock = hash(folder.as_os_str().as_encoded_bytes());
-                (p.to_owned(), lock)
-            }
-            _ => (base.join("mirrors").join(&name), name.clone()),
+        let Ok(place) = fs::read_to_string(item.path()) else {
+            continue;
         };
-        if dir.is_symlink() || !dir.is_dir() {
+        let used = item.metadata()?.modified()?;
+        let (dir, made) = match place.split_once('\n') {
+            Some((dir, made)) => (PathBuf::from(dir), Some(made.to_owned())),
+            None if place.is_empty() => (base.join("mirrors").join(&name), None),
+            // Up to 0.5 a mark had no more than the place. It was written when
+            // the lane was last used, so a folder made later is another one.
+            None => {
+                let dir = PathBuf::from(&place);
+                let made = dir.symlink_metadata().and_then(|m| m.created());
+                if !made.is_ok_and(|t| t <= used) {
+                    continue;
+                }
+                let made = identity(&dir);
+                (dir, made)
+            }
+        };
+        if dir.is_symlink() || !dir.is_dir() || made.is_some() && made != identity(&dir) {
             continue;
         }
         let inputs = base.join("inputs").join(&name);
@@ -836,11 +921,11 @@ pub fn prune(
             .sum::<u64>();
         total += size;
         if name != keep {
-            entries.push((item.metadata()?.modified()?, name, dir, inputs, size, lock));
+            entries.push((used, name, dir, made, inputs, size));
         }
     }
     entries.sort_unstable();
-    for (_, name, dir, inputs, size, lock) in entries {
+    for (_, name, dir, made, inputs, size) in entries {
         if (budget == 0 || total <= budget)
             && (min_disk_gb == 0
                 || limits::Reading::observe(&limits::Limits {
@@ -855,8 +940,12 @@ pub fn prune(
         let lock = fs::File::options()
             .append(true)
             .create(true)
-            .open(base.join("locks").join(&lock))?;
+            .open(base.join("locks").join(folder_lock(base, &dir)?))?;
         if lock.try_lock().is_err() {
+            continue;
+        }
+        // Until the lock was ours, anyone could still change it.
+        if made.is_some() && made != identity(&dir) {
             continue;
         }
         if dir.is_dir() {

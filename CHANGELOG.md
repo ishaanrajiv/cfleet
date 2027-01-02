@@ -4,6 +4,14 @@ Versions follow [semantic versioning](https://semver.org). Before 1.0, a minor v
 
 Use builds of one version on all sides. `cfleet` sends its own build to the other machines, so updating the coordinator is enough.
 
+## Unreleased
+
+- Making room no longer deletes a folder that isn't the lane any more. With `mirrors` set, cfleet remembered only where a lane was, so a folder of yours that later had that name could go. It now also checks that it is the same folder.
+- `cfleet fetch` brings results only to the checkout that ran the job, or to another one if that is gone. From a second checkout it replaced older files there, and the first couldn't get its results any more.
+- A folder from `cfleet stage` is always a copy. Below the state directory its files were links to the kept inputs, so editing one changed what later jobs got.
+- A `skip` with `[` or `\` in it also protects what a job made there. The next run deleted it.
+- `cfleet queue --dir` and `cfleet run` wait for each other if they use the same folder.
+
 ## 0.5.0 (2027-01-02)
 
 - A job goes to the machine where it will probably end first. cfleet learns from its ledger how fast each machine is for each kind of work, such as `cargo test` or `ffmpeg`, what sending files and an empty lane cost, and how much a busy machine slows a job down. **This changes what `order` means:** it decides only where the difference is small or not known yet. Before, a job always went to the lowest `order` with room, however slow that machine was. Set `by_speed = false` at the top of `machines.toml` to keep that.

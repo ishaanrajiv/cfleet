@@ -2775,6 +2775,22 @@ fn skipped_paths_on_the_worker_are_its_own() {
         "a",
         "cat assets/made/there build-x/there && test ! -e other-x",
     ]);
+    // What means something to rsync is part of a name here.
+    let toml = r"name='work'
+linux='.'
+skip=['cache[1]','a\b','c\d-*','e**f']
+";
+    fs::write(l.project.join("cfleet.toml"), toml).unwrap();
+    l.ok(&[
+        "run",
+        "a",
+        r#"mkdir 'cache[1]' 'a\b' 'c\d-1' e-f cache1 && for d in *; do test ! -d "$d" || touch "$d/made"; done"#,
+    ]);
+    l.ok(&[
+        "run",
+        "a",
+        r"ls 'cache[1]/made' 'a\b/made' 'c\d-1/made' e-f/made && test ! -e cache1",
+    ]);
 }
 #[test]
 fn unchanged_inputs_are_not_copied_again_and_changes_always_arrive() {
@@ -3826,6 +3842,138 @@ fn lanes_in_a_folder_of_choice() {
         libc::kill(job.0.id() as i32, libc::SIGTERM);
     }
     assert_eq!(job.code(), 143);
+}
+
+#[test]
+fn a_folder_that_took_a_lanes_place_is_not_cleaned_up() {
+    let l = Lab::new();
+    let cfg = l.dir.join("state/machines.toml");
+    let base = fs::read_to_string(&cfg).unwrap();
+    fs::write(&cfg, format!("{base}mirrors = 'lanes'\n")).unwrap();
+    let lanes = l.dir.join("user/lanes");
+    for lane in ["moved", "gone", "old", "cold"] {
+        l.ok(&["run", lane, "true"]);
+    }
+    let at = |lane: &str| lanes.join(format!("work-{lane}"));
+    let mine = |lane: &str| {
+        fs::create_dir(at(lane)).unwrap();
+        fs::write(at(lane).join("mine"), "x").unwrap();
+    };
+    fs::rename(at("moved"), lanes.join("elsewhere")).unwrap();
+    mine("moved");
+    fs::remove_dir_all(at("gone")).unwrap();
+    mine("gone");
+    // Marks of 0.5 and before say only where the lane was.
+    for mark in fs::read_dir(l.dir.join("state/usage")).unwrap() {
+        let mark = mark.unwrap().path();
+        let place = fs::read_to_string(&mark).unwrap();
+        let (place, _) = place.split_once('\n').unwrap();
+        if [at("old"), at("cold")].contains(&PathBuf::from(place)) {
+            let then = mark.metadata().unwrap().modified().unwrap();
+            fs::write(&mark, place).unwrap();
+            fs::File::open(&mark).unwrap().set_modified(then).unwrap();
+        }
+    }
+    fs::remove_dir_all(at("old")).unwrap();
+    thread::sleep(Duration::from_millis(20));
+    mine("old");
+    fs::write(
+        &cfg,
+        format!("{base}mirrors = 'lanes'\nlimits={{min_disk_gb=4000000000}}\n"),
+    )
+    .unwrap();
+    let job = l.start(&["run", "other", "true"]);
+    l.until(|| !at("cold").exists());
+    for lane in ["moved", "gone", "old"] {
+        assert!(at(lane).join("mine").exists(), "{lane}");
+    }
+    unsafe {
+        libc::kill(job.0.id() as i32, libc::SIGTERM);
+    }
+    assert_eq!(job.code(), 143);
+}
+#[test]
+fn results_go_to_the_checkout_that_asked() {
+    let l = Lab::new();
+    l.worker();
+    let other = l.dir.join("other");
+    fs::create_dir_all(other.join("out/lane")).unwrap();
+    fs::copy(l.project.join("cfleet.toml"), other.join("cfleet.toml")).unwrap();
+    fs::write(other.join("out/lane/data"), "theirs").unwrap();
+    fs::write(l.dir.join("block-fetch"), "").unwrap();
+    assert_eq!(
+        l.start(&["run", "lane", "echo ours > out/data"]).code(),
+        252
+    );
+    fs::remove_file(l.dir.join("block-fetch")).unwrap();
+    let there = |from: &Path| {
+        l.cmd(&["fetch", "lane"])
+            .current_dir(from)
+            .output()
+            .unwrap()
+    };
+    let o = there(&other);
+    assert!(!o.status.success());
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(said.contains(l.project.to_str().unwrap()), "{said}");
+    assert_eq!(
+        fs::read_to_string(other.join("out/lane/data")).unwrap(),
+        "theirs"
+    );
+    // A checkout that is gone, such as a worktree, can't ask for them any more.
+    let moved = l.dir.join("moved");
+    fs::rename(&l.project, &moved).unwrap();
+    success(there(&moved));
+    assert_eq!(
+        fs::read_to_string(moved.join("out/lane/data")).unwrap(),
+        "ours\n"
+    );
+}
+#[test]
+fn a_stage_may_be_edited_wherever_it_is() {
+    let l = Lab::new();
+    fs::write(l.project.join("source"), "original").unwrap();
+    let stage = l.dir.join("state/look");
+    l.ok(&["stage", "code", stage.to_str().unwrap()]);
+    fs::write(stage.join("source"), "edited").unwrap();
+    l.ok(&["run", "code", "grep original source"]);
+}
+#[test]
+fn a_lane_waits_for_a_direct_job_in_its_folder() {
+    let l = Lab::new();
+    let cfg = l.dir.join("state/machines.toml");
+    let base = fs::read_to_string(&cfg).unwrap();
+    for (more, folder) in [("mirrors = 'lanes'\n", "lanes"), ("", "state/mirrors")] {
+        fs::write(&cfg, format!("{base}{more}")).unwrap();
+        l.ok(&["run", "a", "true"]);
+        let lanes = if more.is_empty() {
+            l.dir.join(folder)
+        } else {
+            l.dir.join("user").join(folder)
+        };
+        let lane = fs::read_dir(lanes).unwrap().next().unwrap().unwrap().path();
+        let go = l.dir.join("go");
+        let direct = l.start(&[
+            "queue",
+            "local",
+            "--no-gpu",
+            "-t",
+            "1",
+            "--dir",
+            lane.to_str().unwrap(),
+            "--",
+            "echo x > input; touch $LAB/started; until test -e $LAB/go; do sleep .05; done; cat input",
+        ]);
+        l.until(|| l.dir.join("started").exists());
+        let run = l.start(&["run", "a", "-t", "1", "touch $LAB/ran"]);
+        thread::sleep(Duration::from_millis(700));
+        assert!(!l.dir.join("ran").exists(), "{folder}");
+        fs::write(&go, "").unwrap();
+        assert_eq!((direct.code(), run.code()), (0, 0), "{folder}");
+        for name in ["go", "started", "ran"] {
+            fs::remove_file(l.dir.join(name)).unwrap();
+        }
+    }
 }
 
 /// As `l`, with the end of failed jobs' output kept.

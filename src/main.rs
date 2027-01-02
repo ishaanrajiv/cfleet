@@ -779,7 +779,7 @@ fn entry() -> Result<i32> {
                 staged(
                     &root,
                     &p,
-                    &files::snapshot(&home, &root, &p, "stage", &also, &dest)?,
+                    &files::snapshot(&home, &root, &p, "stage", &also, &dest, false)?,
                     &dest,
                     json,
                 );
@@ -792,7 +792,7 @@ fn entry() -> Result<i32> {
                 staged(
                     &root,
                     &p,
-                    &files::snapshot(&home, &root, &p, &lane, &also, &dest)?,
+                    &files::snapshot(&home, &root, &p, &lane, &also, &dest, false)?,
                     &dest,
                     json,
                 );
