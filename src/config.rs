@@ -93,6 +93,9 @@ pub struct Pool {
     pub project_file: Option<String>,
     /// How much of a failed job's output to keep. Nothing without it.
     pub failed_output_kb: Option<u32>,
+    /// Whether a machine that is known to be faster goes before `order`.
+    #[serde(default = "yes")]
+    pub by_speed: bool,
     pub local: String,
     pub machine: Map<String, Machine>,
 }
@@ -108,6 +111,9 @@ fn yes() -> bool {
 }
 fn one() -> u32 {
     1
+}
+fn even() -> f64 {
+    1.
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -129,6 +135,9 @@ pub struct Machine {
     pub enabled: bool,
     #[serde(default)]
     pub order: i32,
+    /// How fast it is beside the others, until the ledger knows better.
+    #[serde(default = "even")]
+    pub speed: f64,
     pub never: Option<String>,
     #[serde(default)]
     pub limits: limits::Limits,
@@ -178,6 +187,10 @@ impl Pool {
             ensure!(
                 matches!(m.os.as_str(), "linux" | "macos"),
                 "{name}: expected linux or macos"
+            );
+            ensure!(
+                m.speed.is_finite() && (0.01..=100.).contains(&m.speed),
+                "{name}: speed is a number from 0.01 to 100, and 1 is usual"
             );
             for (key, text) in [("label", &m.label), ("description", &m.description)] {
                 ensure!(
@@ -245,6 +258,8 @@ pub struct Project {
     pub allow_private: Vec<String>,
     pub needs: Map<String, String>,
     pub only: Map<String, String>,
+    /// Names for kinds of work, whose speed is learned together.
+    pub kinds: Map<String, String>,
     pub env: Map<String, String>,
     pub draws: Option<String>,
     pub never_draws: Option<String>,
@@ -310,6 +325,7 @@ impl Project {
             .needs
             .values()
             .chain(p.only.values())
+            .chain(p.kinds.values())
             .chain(p.tools.iter())
             .chain(p.draws.iter())
             .chain(p.never_draws.iter())
@@ -318,6 +334,14 @@ impl Project {
             Regex::new(r)?;
         }
         Ok((root.to_owned(), p))
+    }
+    /// The kind of work a command is: what the project calls it, or its programs.
+    pub fn kind(&self, command: &str) -> String {
+        let named = |(_, r): &(&String, &String)| Regex::new(r).unwrap().is_match(command);
+        match self.kinds.iter().find(named) {
+            Some((name, _)) => name.clone(),
+            None => classify::kind(command),
+        }
     }
     pub fn eligible(&self, pool: &Pool, t: &Task, mac: bool) -> Result<Placement> {
         valid(&t.lane)?;

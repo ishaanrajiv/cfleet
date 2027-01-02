@@ -33,13 +33,24 @@ pub fn present(data: &Value) -> bool {
                     .as_u64()
                     .map(|v| format!(" • typical run {v}s"))
                     .unwrap_or_default();
+                let finish = row["finish"]
+                    .as_u64()
+                    .map(|v| {
+                        let basis = match row["basis"].as_str() {
+                            Some("measured") => "measured there",
+                            Some("scaled") => "scaled from another machine",
+                            _ => "a rough guess from similar work",
+                        };
+                        format!(" • done in about {v}s ({basis})")
+                    })
+                    .unwrap_or_default();
                 let avoid = if row["avoid_until"].is_number() {
                     " • avoided"
                 } else {
                     ""
                 };
                 println!(
-                    "  {name:<16} estimated wait {}s{typical}{avoid}",
+                    "  {name:<16} estimated wait {}s{typical}{finish}{avoid}",
                     row["wait"]
                 );
             }

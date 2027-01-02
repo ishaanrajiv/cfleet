@@ -7,6 +7,11 @@ pub struct Estimate {
     pub jobs: usize,
     pub cores: f64,
     pub peak_mb: u64,
+    /// What the choice of machine goes by. Missing where nothing is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<speed::Expect>,
+    #[serde(default)]
+    pub tried: usize,
 }
 pub fn family(cmd: &str) -> String {
     use std::sync::LazyLock;
@@ -33,6 +38,14 @@ fn percentile(mut values: Vec<u64>) -> Option<u64> {
     values.sort_unstable();
     values.get(values.len() * 3 / 4).copied()
 }
+/// Whether what it built is still there.
+pub fn leaves_files(r: &Record) -> bool {
+    r.run_ms > 0
+        && !matches!(
+            r.how.as_str(),
+            "not sent" | "graphics unavailable" | "lost" | "disconnected"
+        )
+}
 /// Where the lane was last built, if that ended within so many milliseconds. A
 /// run that failed counts too: what it built is still there. One that only
 /// looked, never started or lost its machine does not, nor one in another folder.
@@ -48,11 +61,7 @@ pub fn built(log: &[Record], j: &Job, within: u64) -> Option<String> {
                 && !r.job.here
                 // `queue` sends no files. It works in a folder of the caller's.
                 && !r.job.files.is_empty()
-                && r.run_ms > 0
-                && !matches!(
-                    r.how.as_str(),
-                    "not sent" | "graphics unavailable" | "lost" | "disconnected"
-                )
+                && leaves_files(r)
         })?
         .job
         .machine
@@ -105,6 +114,7 @@ pub fn estimate(log: &[Record], j: &Job, name: &str) -> Estimate {
         jobs: times.len(),
         cores,
         peak_mb,
+        ..Default::default()
     }
 }
 pub fn forecast(s: &State, pool: &Pool, j: &Job, name: &str) -> u64 {
@@ -125,7 +135,7 @@ pub fn forecast(s: &State, pool: &Pool, j: &Job, name: &str) -> u64 {
         let duration = o
             .estimates
             .get(name)
-            .and_then(|e| e.usual_ms)
+            .and_then(|e| e.usual_ms.or(e.expect.as_ref().map(|e| e.ms(0.) as u64)))
             .unwrap_or(60000);
         if o.machine.as_deref() == Some(name) {
             let left = duration
@@ -178,6 +188,9 @@ pub fn placement(s: &State, pool: &Pool, j: &Job, reasons: &Map<String, String>)
         .iter()
         .map(|(n, m)| {
             let e = j.estimates.get(n);
+            let expect = e
+                .and_then(|e| e.expect.as_ref())
+                .map(|e| e.ms(s.busy(n, j)) as u64);
             let wait = forecast(s, pool, j, n);
             let can = j.eligible.contains(n);
             json!({"name":n,"can":can,"why":reasons.get(n),"enabled":m.enabled,
@@ -186,6 +199,8 @@ pub fn placement(s: &State, pool: &Pool, j: &Job, reasons: &Map<String, String>)
         "running":s.jobs.iter().filter(|o|o.machine.as_ref()==Some(n)).count(),
         "waiting":s.jobs.iter().filter(|o|o.machine.is_none()&&o.eligible.contains(n)).count(),
         "usual":e.and_then(|e|e.usual_ms.map(|t|t.div_ceil(1000))),"jobs":e.map_or(0,|e|e.jobs),
+        "expect":expect.map(|ms|ms.div_ceil(1000)),"basis":e.and_then(|e|e.expect.as_ref()).map(|e|e.basis),
+        "finish":expect.filter(|_|can).map(|ms|(wait+ms).div_ceil(1000)),
         "mine_until":s.mine.get(n).map(|h|h.until/1000),
         "avoid_until":s.avoid.get(&j.project).and_then(|v|v.get(n)).map(|h|h.until/1000)})
         })

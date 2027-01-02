@@ -94,7 +94,8 @@ exec sh -c "$*"
         fs::write(
             pool,
             format!(
-                "local = \"local\"\n\n[machine.local]\nos = {:?}\nthreads = 4\nslots = 2\n",
+                // Most tests are about the order, whatever this host's load.
+                "by_speed=false\nlocal = \"local\"\n\n[machine.local]\nos = {:?}\nthreads = 4\nslots = 2\n",
                 std::env::consts::OS
             ),
         )
@@ -2560,6 +2561,80 @@ fn a_lane_goes_back_to_the_machine_that_built_it() {
     assert_eq!(goes("next"), "second");
     fs::write(&p, cfg.replacen("order=-1", "order=-2", 1)).unwrap();
     assert_eq!(goes("next"), "helper");
+}
+#[test]
+fn work_goes_where_it_ends_first() {
+    let l = Lab::new();
+    let (p, cfg) = l.second();
+    let cfg = cfg.replace("by_speed=false\n", "");
+    fs::write(&p, &cfg).unwrap();
+    // Six commands of two kinds that ran on both machines. Each machine is
+    // quick at one of them.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let mut log = String::new();
+    for (kind, quick) in [("cargo test", "second"), ("scripts/draw", "helper")] {
+        for (n, machine) in (0..6).flat_map(|n| [(n, "helper"), (n, "second")]) {
+            let run = if machine == quick { 60_000 } else { 240_000 };
+            log += &serde_json::json!({
+                "id":"","project":"work","lane":"old","label":"","who":null,
+                "eligible":["helper","second"],"want":1,"gpu":false,"alone":false,
+                "owner":false,"here":false,"queued":now-run,"started":now-run,
+                "machine":machine,"threads":1,"attempt":1,"reserved":null,"why":null,
+                "fingerprint":"","family":format!("{kind} {n}"),"kind":kind,"files":"x",
+                "retry_after":{},"ended":now,"how":"passed","code":0,"send_ms":0,
+                "fetch_ms":0,"run_ms":run,"cpu_ms":run,"others":0.0
+            })
+            .to_string();
+            log += "\n";
+        }
+    }
+    fs::write(l.dir.join("state/jobs.jsonl"), log).unwrap();
+    let plan = |command: &str| l.json(&["where", "run", "new", command]);
+    assert_eq!(plan("cargo test --new")["goes"], "second");
+    assert_eq!(plan("scripts/draw 7")["goes"], "helper");
+    let machines = plan("cargo test --new")["machines"].clone();
+    let of = |name: &str| {
+        let mut rows = machines.as_array().unwrap().iter();
+        rows.find(|m| m["name"] == name).unwrap().clone()
+    };
+    assert_eq!(of("second")["basis"], "rough");
+    assert!(of("second")["finish"].as_u64() < of("helper")["finish"].as_u64());
+    let text = l.ok(&["where", "run", "new", "cargo test --new"]);
+    assert!(text.contains("a rough guess from similar work"), "{text}");
+    // Faster goes before a lower order, and the owner's word before that.
+    let ranked = cfg.replacen("order=-1", "order=-2", 1);
+    fs::write(&p, &ranked).unwrap();
+    assert_eq!(plan("cargo test --new")["goes"], "second");
+    l.ok(&["free", "helper"]);
+    assert_eq!(plan("cargo test --new")["goes"], "helper");
+    l.ok(&["free", "auto"]);
+    l.ok(&["avoid", "second", "--why", "test"]);
+    assert_ne!(plan("cargo test --new")["goes"], "second");
+    l.ok(&["avoid", "second", "--off"]);
+    fs::write(&p, format!("by_speed=false\n{ranked}")).unwrap();
+    assert_eq!(plan("cargo test --new")["goes"], "helper");
+    // What the project calls a kind is one.
+    fs::write(&p, &cfg).unwrap();
+    fs::write(
+        l.project.join("cfleet.toml"),
+        "name='work'\nlinux='.'\n[kinds]\n'cargo test'='^mine '\n",
+    )
+    .unwrap();
+    assert_eq!(plan("mine 1")["goes"], "second");
+}
+#[test]
+fn records_say_what_ran_and_how_busy_the_rest_was() {
+    let l = Lab::new();
+    l.worker();
+    l.ok(&["run", "one", "sleep .3; sh -c 'echo secret-word'"]);
+    let log = fs::read_to_string(l.dir.join("state/jobs.jsonl")).unwrap();
+    let r: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(r["kind"], "sleep");
+    assert!(r["others"].as_f64().is_some_and(|n| n >= 0.), "{r}");
+    assert!(!log.contains("secret-word"));
 }
 #[test]
 fn a_quick_look_goes_where_the_lane_is() {

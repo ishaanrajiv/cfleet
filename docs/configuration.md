@@ -30,11 +30,31 @@ order = -1
 
 `label` and `description` are for people: the [API](api.md) gives them to dashboards, and commands still take the name (`builder`). Both are optional.
 
-Lower order wins. Machines with the same `order` share the work: a job goes to the one with the smaller share of its threads in use. Before that, `cfleet run` takes a lane back to the one of them where it last ran, within 14 days, so its build files are used again. A failed run counts too. If that machine has no room, the job goes to another at once. `cfleet mac` takes a lane back to the Mac where it ran within the last half hour, passed or failed, whatever the `order`. Each machine has a total thread budget and a slot limit. A job can start with half its capped request. `gpu_slots` limits concurrent GPU jobs. `may` accepts cpu, draw, timing and cuda. A machine can also specify `enabled = false` or a `never` regex. Use `status --probe` to sample current CPU, memory and power readings. Probing connects to enabled machines and may upload a worker. Plain `status` and `where` read coordinator state only.
+A job goes to the machine with room where it will probably end first. cfleet learns that by itself, see [which machine is faster](#which-machine-is-faster). Where it can't tell, or the difference is small, lower `order` wins. Machines with the same `order` share the work: a job goes to the one with the smaller share of its threads in use. Before that, `cfleet run` takes a lane back to the one of them where it last ran, within 14 days, so its build files are used again. A failed run counts too. If that machine has no room, the job goes to another at once. `cfleet mac` takes a lane back to the Mac where it ran within the last half hour, passed or failed, whatever the `order`. So that it learns about all of them, an idle machine that has done little of that kind of work goes before one that has done more. Each machine has a total thread budget and a slot limit. A job can start with half its capped request. `gpu_slots` limits concurrent GPU jobs. `may` accepts cpu, draw, timing and cuda. A machine can also specify `enabled = false` or a `never` regex. Use `status --probe` to sample current CPU, memory and power readings. Probing connects to enabled machines and may upload a worker. Plain `status` and `where` read coordinator state only.
 
 A Mac on battery starts no jobs. They wait for the charger or go to another machine, and what already runs goes on. `--on-battery` starts one job anyway. In the machine's limits, `battery_ok = true` makes that the rule. With `mains_only = true` not even `--on-battery` starts a job there, and a running job pauses and is stopped after `battery_grace_secs` (300 by default) without the charger.
 
 Lanes are kept under `~/.cache/cfleet/mirrors`, in folders with hashed names. Set `mirrors = "work"` for a machine to keep them in `~/work/<project>-<lane>` there, for example because other scripts open what was built. A folder that already has that name becomes the lane: its files are replaced by the project's, and what builds left in it stays.
+
+### Which machine is faster
+
+One machine is often faster at one kind of work and slower at another, so `cfleet run` and `cfleet mac` go by what the ledger says. There is nothing to set up, and it stays on the coordinator.
+
+- **Kinds.** A kind is the programs a command runs, such as `cargo test`, `ffmpeg` or `scripts/render`. Machines are compared through commands of a kind that ran on several of them. Until there are any, a kind counts like all other work, and a new machine like the average one. Each difference is believed more as matching runs add up. Runs fade within days, so a machine that got slower or faster is noticed.
+- **Busy machines.** Each run records how many cores everything else on the machine used meanwhile, whether cfleet started it or not. What that does to a run is learned for each machine and taken off, so one that was full when it was measured doesn't count as slow. What runs there when a job is placed counts again.
+- **Moving has a price.** The time to send files and to build in an empty lane is learned for each project, and a lane that has its files elsewhere stays unless the move pays.
+- **When it goes before the order.** The other machine must have room now and end the job at least a fifth sooner, and by more than 5 seconds. Reservations, `free`, `avoid`, `--on`, and what a machine may run always go first. A job doesn't wait for a faster machine that is full.
+
+`cfleet where run <lane> '<command>'` shows when the job would be done on each machine, and whether that was measured there, scaled from another machine or is a rough guess. `--json` has it as `finish`, `expect` and `basis`.
+
+Give a kind a name in the project's settings where the guess is too coarse or too fine, for example if one script does very different things. The same name in several projects is one kind:
+
+```toml
+[kinds]
+encode = '^scripts/video .*--encode'
+```
+
+`speed = 2` for a machine says that it is about twice as fast as the others, until there are runs to go by. Set top-level `by_speed = false` to go by `order` alone.
 
 Set top-level `project_file = "other.toml"` if your projects already keep these settings under another name. `cfleet.toml` wins where a folder has both.
 
