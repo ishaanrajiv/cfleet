@@ -465,9 +465,8 @@ pub fn execute(
         1024
     };
     end.peak_mb = (used.ru_maxrss as u64).div_ceil(units);
-    end.cpu_ms = ((used.ru_utime.tv_sec + used.ru_stime.tv_sec) * 1000
-        + i64::from((used.ru_utime.tv_usec + used.ru_stime.tv_usec) as i32) / 1000)
-        as u64;
+    end.cpu_ms = (used.ru_utime.tv_sec + used.ru_stime.tv_sec) as u64 * 1000
+        + (used.ru_utime.tv_usec + used.ru_stime.tv_usec) as u64 / 1000;
     if !req.policy.quick {
         let mut simulators = simulators.lock().unwrap();
         if count {

@@ -28,7 +28,8 @@ A build from source can use other machines of its own platform. For another plat
 ## Release
 
 1. Set the version in `Cargo.toml` and date the section in `CHANGELOG.md`.
-2. Push a tag such as `v0.2.0`. The release workflow tests and builds each platform on its own system, and drafts a release with checksums and provenance.
-3. Install from the draft, check it, and publish it.
+2. Start the release workflow by hand on that commit. It drafts nothing without a tag, and finds what only another system's checks see.
+3. Push a tag such as `v0.2.0`. The release workflow tests and builds each platform on its own system, and drafts a release with checksums and provenance.
+4. Install from the draft, check it, and publish it.
 
 Without GitHub's runners: `scripts/build` on Linux and on a Mac, collect `target/dist`, then `scripts/package`.
