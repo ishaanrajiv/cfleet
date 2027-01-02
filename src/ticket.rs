@@ -56,7 +56,7 @@ pub fn serve(home: &Path, pool: &Pool) -> Result<i32> {
     let mut admitted = None;
     loop {
         if admitted.is_none() {
-            admitted = lease.change(|s, i| Ok(s.admit(pool, i)))?;
+            admitted = lease.admit(pool)?;
         }
         let msg = lease.observe(|s, i| {
             let j = &s.jobs[i];

@@ -146,6 +146,9 @@ impl Handoff {
                 }
             }
         }
+        if pool.gone(lease.dir).contains(&name) {
+            return Ok(false);
+        }
         let m = &pool.machine[&name];
         let mut target = job.clone();
         target.threads = threads;

@@ -23,6 +23,10 @@ Use builds of one version on all sides. `cfleet` sends its own build to the othe
 - A job that removes its `out/` keeps its exit code. It ended with 1, and its results could never be collected.
 - The CPU time and memory in the ledger are the job's alone. cfleet's own questions to the system were counted too.
 - The API gives a Mac's CPU use from the first answer on. It was sometimes empty.
+- An `--alone` job no longer starts beside a `--quick` one. While it waits for the last of those, no new one starts.
+- A waiting job doesn't go to a machine that was disabled or removed meanwhile.
+- Two jobs that each run something in the other's lane no longer wait for each other forever. The second of these runs ends at once and says why.
+- `cfleet queue` keeps several arguments apart, as its help says: `-- printf '%s' 'a b'` has two. They were joined into one command for the shell. To use the shell's `$NAME` or `&&`, give the whole command as one argument.
 
 ## 0.5.0 (2027-01-02)
 
