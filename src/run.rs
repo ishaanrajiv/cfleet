@@ -336,14 +336,14 @@ fn direct_job(
     // It waits for the folder's lock, which a job around it may have.
     let here = pool.machine[&job.eligible[0]].ssh.is_none();
     let held = if here { queue::held(home) } else { vec![] };
-    if here
-        && !job.here
-        && !job.quick
-        && !held.is_empty()
-        && let Ok(folder) = path.canonicalize()
-    {
+    // A link may lead elsewhere by the time the job starts.
+    let path = match path.canonicalize() {
+        Ok(real) if here && !job.here => real,
+        _ => path,
+    };
+    if here && !job.here && !job.quick && !held.is_empty() && path.is_dir() {
         let mut lanes = held.clone();
-        lanes.push(files::folder_lock(home, &folder)?);
+        lanes.push(files::folder_lock(home, &path)?);
         job.inner.insert(job.id.clone(), lanes);
     }
     let held: String = held.iter().map(|l| format!(":{l}")).collect();
@@ -647,7 +647,13 @@ impl Work<'_> {
                 let before = now();
                 let mut result = None;
                 for i in 0..3 {
-                    match receipt.get(self.home, self.pool, self.root, false) {
+                    match receipt.get(
+                        self.home,
+                        self.pool,
+                        self.root,
+                        receipt.root_id.as_deref(),
+                        false,
+                    ) {
                         Ok(end) => {
                             result = Some(end);
                             break;

@@ -548,20 +548,27 @@ impl Receipt {
     pub fn path(&self, home: &Path) -> PathBuf {
         home.join("pending").join(&self.key)
     }
-    fn same(&self, root: &Path, late: bool) -> Result<()> {
+    fn same(&self, root: &Path, id: Option<&str>) -> Result<()> {
         ensure!(
-            late || self.root_id.is_none() || self.root_id == identity(root),
-            "{} was moved or replaced while the job ran. Its results wait for `cfleet fetch {}`",
+            id.is_none() || id == identity(root).as_deref(),
+            "{} was moved or replaced meanwhile. The results wait for `cfleet fetch {}`",
             root.display(),
             self.lane
         );
         Ok(())
     }
-    /// Only for the one that holds it. `late`: nobody waited for them, so what a
-    /// later job has returned since stays.
-    pub fn get(&self, home: &Path, pool: &Pool, root: &Path, late: bool) -> Result<worker::End> {
+    /// Only for the one that holds it. `id`: the folder that `root` has to be still.
+    /// `late`: nobody waited for them, so what a later job has returned since stays.
+    pub fn get(
+        &self,
+        home: &Path,
+        pool: &Pool,
+        root: &Path,
+        id: Option<&str>,
+        late: bool,
+    ) -> Result<worker::End> {
         valid(&self.key)?;
-        self.same(root, late)?;
+        self.same(root, id)?;
         let m = pool
             .machine
             .get(&self.machine)
@@ -582,9 +589,16 @@ impl Receipt {
         let out = base.join("out");
         if out.is_dir() {
             valid(&self.lane)?;
-            ensure!(!root.join("out").is_symlink(), "refusing linked out/");
             let dest = root.join("out").join(&self.lane);
-            ensure!(!dest.is_symlink(), "refusing symlinked output directory");
+            let unlinked = |rel: &Path| {
+                ensure!(!root.join("out").is_symlink(), "refusing linked out/");
+                ensure!(!dest.is_symlink(), "refusing symlinked output directory");
+                for parent in rel.ancestors() {
+                    ensure!(!dest.join(parent).is_symlink(), "linked result destination")
+                }
+                Ok(())
+            };
+            unlinked(Path::new(""))?;
             mkdir(&dest)?;
             let managed = home
                 .join("returned")
@@ -598,12 +612,11 @@ impl Receipt {
             // First all of them beside their places, then each into its place. What
             // can go wrong mostly does before the first is replaced.
             let mut ready = vec![];
-            for rel in tree(&out)?.keys() {
+            let results = tree(&out)?;
+            for rel in results.keys() {
                 let marker = managed.join(hash(rel.as_os_str().as_encoded_bytes()));
                 let file = dest.join(rel);
-                for parent in rel.ancestors() {
-                    ensure!(!dest.join(parent).is_symlink(), "linked result destination")
-                }
+                unlinked(rel)?;
                 let src = out.join(rel);
                 ensure!(!src.is_symlink(), "linked result");
                 mkdir(file.parent().unwrap())?;
@@ -632,12 +645,14 @@ impl Receipt {
                         return Err(edited(&file));
                     }
                 }
-                ready.push((tmp, version, file, seen, marker));
+                ready.push((tmp, version, rel, seen, marker));
             }
             // They are in the folder that has the name now. Should another take
             // the name after this, they are no longer found under it.
-            self.same(root, late)?;
-            for (tmp, version, file, seen, marker) in ready {
+            self.same(root, id)?;
+            for (tmp, version, rel, seen, marker) in ready {
+                unlinked(rel)?;
+                let file = dest.join(rel);
                 if version_of(&file) != seen {
                     return Err(edited(&file));
                 }
@@ -662,16 +677,18 @@ fn edited(file: &Path) -> anyhow::Error {
         file.display()
     )
 }
-/// Changes with every edit, also one that puts another file in its place.
+/// Changes with every edit, also one that puts another file in its place. Not
+/// with the number of its names: another result can be a hard link to it.
 fn version_of(file: &Path) -> Option<(u64, u64, i64, i64)> {
     use std::os::unix::fs::MetadataExt;
     let m = file.symlink_metadata().ok()?;
-    Some((m.ino(), m.size(), m.ctime(), m.ctime_nsec()))
+    Some((m.ino(), m.size(), m.mtime(), m.mtime_nsec()))
 }
 pub fn fetch(home: &Path, pool: &Pool, root: &Path, project: &str, lane: &str) -> Result<()> {
     valid(lane)?;
     let dir = home.join("pending");
     mkdir(&dir)?;
+    let id = identity(root);
     let mut n = 0;
     let mut others = vec![];
     let mut found = vec![];
@@ -724,7 +741,7 @@ pub fn fetch(home: &Path, pool: &Pool, root: &Path, project: &str, lane: &str) -
             .and_then(|m| r.outcome(home, m))
             .and_then(|end| {
                 end.is_some()
-                    .then(|| r.get(home, pool, root, true))
+                    .then(|| r.get(home, pool, root, id.as_deref(), true))
                     .transpose()
             });
         let end = match end {
@@ -863,6 +880,7 @@ pub fn apply(from: &Path, to: &Path, seed: Option<&str>, keep: &[String]) -> Res
             c.arg(protect(&rel, false, true));
         }
     }
+    let mut room = 100_000; // A command line holds only so much.
     for path in keep.iter().map(|s| s.trim_matches('/')) {
         if path.is_empty() {
             continue;
@@ -873,8 +891,11 @@ pub fn apply(from: &Path, to: &Path, seed: Option<&str>, keep: &[String]) -> Res
         if path.contains('?') {
             let mut names = matching(to, path);
             names.retain(|n| !n.is_ascii());
-            if names.len() > 500 {
-                // More than a command line holds. Rather keep too much.
+            let size: usize = names.iter().map(|n| n.len() + 20).sum();
+            if size <= room {
+                room -= size;
+            } else {
+                // Rather keep too much.
                 names.clear();
                 let path = path.replace('?', "*");
                 c.arg(protect(&path, true, false))

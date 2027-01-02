@@ -4661,3 +4661,94 @@ until test -s $LAB/child; do sleep .05; done; touch $LAB/running; sleep 40",
     assert_eq!(job.code(), 143);
     l.until(|| !lives(&pid));
 }
+#[test]
+fn results_go_only_where_their_folder_was() {
+    let l = Lab::new();
+    let data = l.project.join("out/a/data");
+    let returned = l.dir.join("state/returned");
+    let hold = || {
+        let locks: Vec<_> = fs::read_dir(&returned)
+            .unwrap()
+            .map(|e| fs::File::open(e.unwrap().path().join("mutex")).unwrap())
+            .collect();
+        for lock in &locks {
+            lock.lock().unwrap()
+        }
+        locks
+    };
+    l.ok(&["run", "a", "echo first > out/data"]);
+    // `out` becomes a link while the results wait for others to be written.
+    let locks = hold();
+    let job = l.start(&["run", "a", "echo second > out/data; touch $LAB/ended"]);
+    l.until(|| l.dir.join("ended").exists());
+    thread::sleep(Duration::from_millis(1500));
+    let elsewhere = l.dir.join("elsewhere");
+    fs::rename(l.project.join("out"), &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, l.project.join("out")).unwrap();
+    drop(locks);
+    assert_eq!(job.code(), 252);
+    let kept = fs::read_to_string(elsewhere.join("a/data")).unwrap();
+    assert_eq!(kept, "first\n");
+    fs::remove_file(l.project.join("out")).unwrap();
+    fs::rename(&elsewhere, l.project.join("out")).unwrap();
+    // Another checkout takes the name while `fetch` waits.
+    let locks = hold();
+    let fetch = l.start(&["fetch", "a"]);
+    thread::sleep(Duration::from_millis(1500));
+    let moved = l.dir.join("moved");
+    fs::rename(&l.project, &moved).unwrap();
+    fs::create_dir_all(data.parent().unwrap()).unwrap();
+    fs::write(&data, "mine").unwrap();
+    fs::File::open(&data)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    drop(locks);
+    assert_ne!(fetch.code(), 0);
+    assert_eq!(fs::read_to_string(&data).unwrap(), "mine");
+    success(l.cmd(&["fetch", "a"]).current_dir(&moved).output().unwrap());
+    let theirs = fs::read_to_string(moved.join("out/a/data")).unwrap();
+    assert_eq!(theirs, "second\n");
+}
+#[test]
+fn a_result_that_is_a_hard_link_to_another_is_replaced() {
+    let l = Lab::new();
+    let job = ["run", "a", "date +%N > out/one; cp out/one out/two"];
+    l.ok(&job);
+    let out = l.project.join("out/a");
+    fs::remove_file(out.join("two")).unwrap();
+    fs::hard_link(out.join("one"), out.join("two")).unwrap();
+    l.ok(&["run", "a", "echo new > out/one; echo newer > out/two"]);
+    assert_eq!(fs::read_to_string(out.join("one")).unwrap(), "new\n");
+    assert_eq!(fs::read_to_string(out.join("two")).unwrap(), "newer\n");
+}
+#[test]
+fn a_direct_job_runs_in_the_folder_it_was_given() {
+    let l = Lab::new();
+    let (given, other) = (l.dir.join("given"), l.dir.join("other"));
+    fs::create_dir(&given).unwrap();
+    fs::create_dir(&other).unwrap();
+    let link = l.dir.join("link");
+    std::os::unix::fs::symlink(&given, &link).unwrap();
+    l.ok(&["mine", "local"]);
+    let job = l.start(&[
+        "queue",
+        "local",
+        "--no-gpu",
+        "--dir",
+        link.to_str().unwrap(),
+        "--",
+        "touch here",
+    ]);
+    l.until(|| {
+        let state = fs::read(l.dir.join("state/state.json")).unwrap();
+        let state: Value = serde_json::from_slice(&state).unwrap();
+        state["jobs"].as_array().is_some_and(|j| !j.is_empty())
+    });
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    l.ok(&["mine", "local", "--off"]);
+    assert_eq!(job.code(), 0);
+    assert!(given.join("here").exists());
+    assert!(!other.join("here").exists());
+}

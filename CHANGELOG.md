@@ -13,6 +13,7 @@ Use builds of one version on all sides. `cfleet` sends its own build to the othe
 - `cfleet queue --dir` and `cfleet run` wait for each other if they use the same folder.
 - A damaged line in the ledger costs only that line. After a power cut, half a line could take the next record with it, or keep `run`, `here` and even `mine` from working. Each record is now on the disk before the next step.
 - `cfleet failed` also shows the output of a job that had to wait for a machine's owner first.
+- `cfleet failed` keeps the last error even if much other output came at the same moment, which could push it out.
 - `/api/v1/events` no longer misses a job that ended just as the ledger was shortened.
 - `ledger`, `mine` and `here` read the ledger before or after they have the queue to themselves. With a long one, all other jobs waited meanwhile.
 - A job stops in time also while the system is slow to answer cfleet's questions about power, heat, memory or disk. Such a question could hold up the stop for so long that the job was already running somewhere else. Each now has 10 seconds, and without an answer the last one counts.

@@ -20,31 +20,62 @@ const AGE_MS: u64 = 14 * 86_400_000;
 /// The most a pipe holds. What a job wrote before it ended is no more than this.
 const PIPE: usize = 1 << 20;
 
+/// The end of what came through two pipes, in the order it arrived. That order
+/// is partly chance, so neither takes more than half from the other: a long
+/// output must not push out the error that came just before it.
+#[derive(Default)]
+struct End {
+    parts: VecDeque<(usize, VecDeque<u8>)>,
+    size: [usize; 2],
+}
+impl End {
+    fn add(&mut self, most: usize, pipe: usize, data: &[u8]) {
+        let data = &data[data.len().saturating_sub(most)..];
+        match self.parts.back_mut() {
+            Some((last, bytes)) if *last == pipe => bytes.extend(data),
+            _ => self.parts.push_back((pipe, data.iter().copied().collect())),
+        }
+        self.size[pipe] += data.len();
+        while self.size[0] + self.size[1] > most {
+            let over = self.size[0] + self.size[1] - most;
+            let size = self.size;
+            let oldest = |(pipe, _): &(usize, _)| size[*pipe] > most / 2;
+            let Some(i) = self.parts.iter().position(oldest) else {
+                return;
+            };
+            let (pipe, bytes) = &mut self.parts[i];
+            let n = over.min(bytes.len()).min(size[*pipe] - most / 2);
+            bytes.drain(..n);
+            self.size[*pipe] -= n;
+            if bytes.is_empty() {
+                self.parts.remove(i);
+            }
+        }
+    }
+}
 /// The last bytes of what passes through.
 #[derive(Clone)]
 pub struct Tail {
     most: usize,
-    bytes: Arc<Mutex<VecDeque<u8>>>,
+    end: Arc<Mutex<End>>,
 }
 impl Tail {
     pub fn new(pool: &Pool) -> Option<Self> {
         pool.failed_output_kb.map(|kb| Self {
             most: kb as usize * 1024,
-            bytes: Arc::default(),
+            end: Arc::default(),
         })
     }
-    fn add(&self, data: &[u8]) {
-        let mut bytes = self.bytes.lock().unwrap_or_else(PoisonError::into_inner);
-        bytes.extend(&data[data.len().saturating_sub(self.most)..]);
-        let over = bytes.len().saturating_sub(self.most);
-        bytes.drain(..over);
+    fn add(&self, pipe: usize, data: &[u8]) {
+        let mut end = self.end.lock().unwrap_or_else(PoisonError::into_inner);
+        end.add(self.most, pipe, data)
     }
     /// Keeps it under the attempt's name if the job failed. Trouble here is no
     /// reason to change how the job ends.
     pub fn keep(&self, home: &Path, job: &Job, how: &str) {
-        let bytes = self.bytes.lock().unwrap_or_else(PoisonError::into_inner);
+        let end = self.end.lock().unwrap_or_else(PoisonError::into_inner);
         if job.quick
-            || bytes.is_empty()
+            || end.parts.is_empty()
             || matches!(how, "passed" | "stopped" | "cancelled" | "held" | "offline")
         {
             return;
@@ -54,9 +85,11 @@ impl Tail {
             mkdir(&dir)?;
             // Readable for this account alone, as every temporary file is made.
             let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-            let (a, b) = bytes.as_slices();
-            tmp.write_all(a)?;
-            tmp.write_all(b)?;
+            for (_, bytes) in &end.parts {
+                let (a, b) = bytes.as_slices();
+                tmp.write_all(a)?;
+                tmp.write_all(b)?;
+            }
             tmp.persist(dir.join(name(job)))?;
             prune(&dir);
             Ok(())
@@ -151,10 +184,10 @@ impl Tee {
         Ok(tee)
     }
     fn pump(&mut self, tail: &Tail, from: PipeReader, to: BorrowedFd) -> Result<()> {
-        let (tail, ended) = (tail.clone(), self.ended.clone());
+        let (tail, ended, pipe) = (tail.clone(), self.ended.clone(), self.pumps.len());
         let to = File::from(to.try_clone_to_owned()?);
         self.pumps
-            .push(thread::spawn(move || pass(from, to, &tail, &ended)));
+            .push(thread::spawn(move || pass(from, to, &tail, pipe, &ended)));
         Ok(())
     }
     /// After the command has ended: pass on what is still in the pipes.
@@ -175,7 +208,7 @@ fn ready(fd: i32, events: libc::c_short, ms: i32) -> bool {
 }
 // A process the job left behind can hold the pipe open, so the end of the
 // command ends this as well, not only the end of the pipe.
-fn pass(mut from: PipeReader, mut to: File, tail: &Tail, ended: &AtomicBool) {
+fn pass(mut from: PipeReader, mut to: File, tail: &Tail, pipe: usize, ended: &AtomicBool) {
     let mut buffer = [0; 16384];
     let mut left = PIPE;
     while left > 0 {
@@ -193,7 +226,7 @@ fn pass(mut from: PipeReader, mut to: File, tail: &Tail, ended: &AtomicBool) {
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(_) => return,
         };
-        tail.add(&buffer[..n]);
+        tail.add(pipe, &buffer[..n]);
         // Nobody reads any more. Closing the pipe tells the job, as it would
         // have noticed without one in between.
         if !write(&mut to, &buffer[..n]) {
@@ -218,4 +251,27 @@ fn write(to: &mut File, mut data: &[u8]) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn one_pipe_does_not_push_out_the_other() {
+        let end = |parts: &[(usize, &str)]| {
+            let mut end = End::default();
+            for (pipe, text) in parts {
+                end.add(10, *pipe, text.as_bytes())
+            }
+            let bytes = end.parts.into_iter().flat_map(|(_, b)| b).collect();
+            String::from_utf8(bytes).unwrap()
+        };
+        assert_eq!(end(&[(0, "0123456789abc")]), "3456789abc");
+        assert_eq!(end(&[(1, "err"), (0, "0123456789abc")]), "err6789abc");
+        assert_eq!(end(&[(0, "0123456789abc"), (1, "err")]), "6789abcerr");
+        let both = [(0, "01234567"), (1, "abcdefgh"), (0, "89")];
+        assert_eq!(end(&both), "567defgh89");
+        let many: Vec<_> = (0..40).map(|i| (i % 2, "xy")).collect();
+        assert_eq!(end(&many).len(), 10);
+    }
 }
