@@ -6,10 +6,10 @@ Use builds of one version on all sides. `cfleet` sends its own build to the othe
 
 ## Unreleased
 
-- Making room no longer deletes a folder that isn't the lane any more. With `mirrors` set, cfleet remembered only where a lane was, so a folder of yours that later had that name could go. It now also checks that it is the same folder.
-- `cfleet fetch` brings results only to the checkout that ran the job, or to another one if that is gone. From a second checkout it replaced older files there, and the first couldn't get its results any more.
+- Making room no longer deletes a folder that isn't the lane any more. With `mirrors` set, cfleet remembered only where a lane was, so a folder of yours that later had that name could go. It now also checks that it is the same folder, and leaves a lane from before this version alone until it is used again. A disk that can't be read no longer counts as a full one.
+- `cfleet fetch` brings results only to the checkout that ran the job, or to another one if that is gone. From a second checkout it replaced older files there, and the first couldn't get its results any more. This also holds if another folder took the checkout's place while the job ran.
 - A folder from `cfleet stage` is always a copy. Below the state directory its files were links to the kept inputs, so editing one changed what later jobs got.
-- A `skip` with `[` or `\` in it also protects what a job made there. The next run deleted it.
+- A `skip` with `[` or `\` in it also protects what a job made there. The next run deleted it. So did a `?` that stands for a letter such as `é`.
 - `cfleet queue --dir` and `cfleet run` wait for each other if they use the same folder.
 - A damaged line in the ledger costs only that line. After a power cut, half a line could take the next record with it, or keep `run`, `here` and even `mine` from working. Each record is now on the disk before the next step.
 - `cfleet failed` also shows the output of a job that had to wait for a machine's owner first.
@@ -21,6 +21,7 @@ Use builds of one version on all sides. `cfleet` sends its own build to the othe
 - `cfleet fetch` collects what it can when one of several results isn't there yet, and older results don't replace those of a later job.
 - `--fetch all` returns nothing for an attempt that never began. It could bring back the files of an earlier job.
 - A job that removes its `out/` keeps its exit code. It ended with 1, and its results could never be collected.
+- Results come back whole or not at all. If the disk was full or a file couldn't be read, part of them could replace older ones.
 - The CPU time and memory in the ledger are the job's alone. cfleet's own questions to the system were counted too.
 - The API gives a Mac's CPU use from the first answer on. It was sometimes empty.
 - An `--alone` job no longer starts beside a `--quick` one. While it waits for the last of those, no new one starts.

@@ -52,19 +52,55 @@ fn table() -> Vec<(i32, i32, i32)> {
             })
             .collect();
     }
-    limits::capture("ps", &["-axo", "pid=,ppid=,pgid="])
-        .lines()
-        .filter_map(|line| {
-            let mut f = line.split_whitespace().map(|n| n.parse().ok());
-            Some((f.next()??, f.next()??, f.next()??))
+    native()
+}
+#[cfg(target_os = "macos")]
+fn native() -> Vec<(i32, i32, i32)> {
+    // Starting ps can take long on a busy machine, and this is how jobs are stopped.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Short {
+        pid: u32,
+        parent: u32,
+        group: u32,
+        status: u32,
+        name: [u8; 16],
+        // Flags, the six user and group numbers, and one in reserve
+        rest: [u32; 8],
+    }
+    let size = std::mem::size_of::<i32>();
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) }.max(0) as usize;
+    let mut pids = vec![0i32; count + 256];
+    let count = unsafe {
+        libc::proc_listallpids(pids.as_mut_ptr().cast(), (pids.len() * size) as libc::c_int)
+    };
+    pids.truncate(count.max(0) as usize);
+    pids.into_iter()
+        .filter_map(|pid| {
+            let mut s = Short::default();
+            let size = std::mem::size_of::<Short>() as libc::c_int;
+            let n = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDT_SHORTBSDINFO,
+                    0,
+                    (&raw mut s).cast(),
+                    size,
+                )
+            };
+            (n == size).then_some((pid, s.parent as i32, s.group as i32))
         })
         .collect()
+}
+#[cfg(not(target_os = "macos"))]
+fn native() -> Vec<(i32, i32, i32)> {
+    vec![]
 }
 /// The leader, everything below it and everything still in its group or session.
 /// With the job's key, also what has left them.
 fn family(leader: i32, key: Option<&str>) -> BTreeSet<i32> {
     let rows = table();
-    let mut found = members(&rows, leader);
+    let mut found = session(&rows, leader);
     if let Some(key) = key {
         let mut buffer = vec![];
         for (pid, ..) in &rows {
@@ -74,17 +110,22 @@ fn family(leader: i32, key: Option<&str>) -> BTreeSet<i32> {
             }
         }
     }
-    found
+    // Of these too, as one of them can have cleared its children's environment.
+    below(&rows, found)
 }
 /// The same, from a table of process, parent and group.
 pub fn members(rows: &[(i32, i32, i32)], leader: i32) -> BTreeSet<i32> {
-    let mut found: BTreeSet<i32> = rows
-        .iter()
+    below(rows, session(rows, leader))
+}
+fn session(rows: &[(i32, i32, i32)], leader: i32) -> BTreeSet<i32> {
+    rows.iter()
         .filter(|(pid, _, group)| {
             *pid == leader || *group == leader || unsafe { libc::getsid(*pid) } == leader
         })
         .map(|r| r.0)
-        .collect();
+        .collect()
+}
+fn below(rows: &[(i32, i32, i32)], mut found: BTreeSet<i32>) -> BTreeSet<i32> {
     loop {
         let before = found.len();
         for (pid, parent, _) in rows {

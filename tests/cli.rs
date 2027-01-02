@@ -2830,6 +2830,20 @@ skip=['cache[1]','a\b','c\d-*','e**f']
         "a",
         r"ls 'cache[1]/made' 'a\b/made' 'c\d-1/made' e-f/made && test ! -e cache1",
     ]);
+    // One character can be several bytes.
+    fs::write(
+        l.project.join("cfleet.toml"),
+        "name='work'\nlinux='.'\nskip=['sub/c?']\n",
+    )
+    .unwrap();
+    fs::create_dir(l.project.join("sub")).unwrap();
+    fs::write(l.project.join("sub/file"), "").unwrap();
+    l.ok(&[
+        "run",
+        "a",
+        "mkdir sub/cé sub/cab; touch sub/cé/made sub/cab/made",
+    ]);
+    l.ok(&["run", "a", "test -e sub/cé/made && test ! -e sub/cab"]);
 }
 #[test]
 fn unchanged_inputs_are_not_copied_again_and_changes_always_arrive() {
@@ -3890,6 +3904,8 @@ fn a_folder_that_took_a_lanes_place_is_not_cleaned_up() {
     let base = fs::read_to_string(&cfg).unwrap();
     fs::write(&cfg, format!("{base}mirrors = 'lanes'\n")).unwrap();
     let lanes = l.dir.join("user/lanes");
+    fs::create_dir_all(lanes.join("before")).unwrap();
+    fs::write(lanes.join("before/mine"), "x").unwrap();
     for lane in ["moved", "gone", "old", "cold"] {
         l.ok(&["run", lane, "true"]);
     }
@@ -3902,20 +3918,20 @@ fn a_folder_that_took_a_lanes_place_is_not_cleaned_up() {
     mine("moved");
     fs::remove_dir_all(at("gone")).unwrap();
     mine("gone");
-    // Marks of 0.5 and before say only where the lane was.
+    // Marks of 0.5 and before say only where the lane was. Here one of your
+    // own folders took its place that is older than the lane.
     for mark in fs::read_dir(l.dir.join("state/usage")).unwrap() {
         let mark = mark.unwrap().path();
         let place = fs::read_to_string(&mark).unwrap();
         let (place, _) = place.split_once('\n').unwrap();
-        if [at("old"), at("cold")].contains(&PathBuf::from(place)) {
+        if at("old") == *place {
             let then = mark.metadata().unwrap().modified().unwrap();
             fs::write(&mark, place).unwrap();
             fs::File::open(&mark).unwrap().set_modified(then).unwrap();
         }
     }
     fs::remove_dir_all(at("old")).unwrap();
-    thread::sleep(Duration::from_millis(20));
-    mine("old");
+    fs::rename(lanes.join("before"), at("old")).unwrap();
     fs::write(
         &cfg,
         format!("{base}mirrors = 'lanes'\nlimits={{min_disk_gb=4000000000}}\n"),
@@ -4395,4 +4411,157 @@ fn queue_keeps_the_arguments_apart() {
     let mut args = vec!["queue", "local", "--no-gpu", "-t", "1", "--"];
     args.extend(words);
     assert_eq!(l.ok(&args), "a  b|$HOME|it's|1|");
+}
+
+#[test]
+fn results_that_cannot_all_be_collected_replace_nothing() {
+    let l = Lab::new();
+    l.ok(&["run", "a", "echo old > out/data"]);
+    let job = l.start(&[
+        "run",
+        "a",
+        "echo new > out/data; echo x > out/locked; chmod 0 out/locked",
+    ]);
+    assert_eq!(job.code(), 252);
+    let data = || fs::read_to_string(l.project.join("out/a/data")).unwrap();
+    assert_eq!(data(), "old\n");
+    l.ok(&["run", "a", "--fetch", "all", "chmod 600 out/locked"]);
+    assert_eq!(data(), "new\n");
+}
+#[test]
+fn a_checkout_that_took_anothers_place_gets_none_of_its_results() {
+    let l = Lab::new();
+    let job = l.start(&[
+        "run",
+        "a",
+        "echo theirs > out/data; touch $LAB/running; until test -e $LAB/done; do sleep .05; done",
+    ]);
+    l.until(|| l.dir.join("running").exists());
+    let moved = l.dir.join("moved");
+    fs::rename(&l.project, &moved).unwrap();
+    fs::create_dir_all(l.project.join("out/a")).unwrap();
+    fs::copy(moved.join("cfleet.toml"), l.project.join("cfleet.toml")).unwrap();
+    let mine = l.project.join("out/a/data");
+    fs::write(&mine, "mine").unwrap();
+    fs::File::open(&mine)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    fs::write(l.dir.join("done"), "").unwrap();
+    assert_eq!(job.code(), 252);
+    assert_eq!(fs::read_to_string(&mine).unwrap(), "mine");
+    success(l.cmd(&["fetch", "a"]).current_dir(&moved).output().unwrap());
+    let theirs = fs::read_to_string(moved.join("out/a/data")).unwrap();
+    assert_eq!(theirs, "theirs\n");
+}
+#[test]
+fn a_direct_job_cannot_wait_for_the_folder_it_has() {
+    let l = Lab::new();
+    l.ok(&["run", "a", "true"]);
+    let lanes = l.dir.join("state/mirrors");
+    let lane = fs::read_dir(lanes).unwrap().next().unwrap().unwrap().path();
+    let job = Running(
+        l.cmd(&[
+            "queue",
+            "local",
+            "--no-gpu",
+            "--dir",
+            lane.to_str().unwrap(),
+        ])
+        .args(["--", "\"$TOOL\" run a true 2> $LAB/said"])
+        .env("TOOL", BIN)
+        .spawn()
+        .unwrap(),
+    );
+    assert_eq!(job.code(), 1);
+    let said = fs::read_to_string(l.dir.join("said")).unwrap();
+    assert!(said.contains("active lane"), "{said}");
+    // A look holds nothing, so nobody waits for it.
+    let held = |quick: &[&str]| {
+        let mut args = vec!["run", "a"];
+        args.extend(quick);
+        args.push("echo \"held $CFLEET_HELD\"");
+        l.ok(&args)
+    };
+    assert!(held(&[]).contains("held :"));
+    assert!(held(&["--quick"]).contains("held \n"));
+}
+#[test]
+fn cfleets_questions_end_with_the_job() {
+    let l = Lab::new();
+    fs::write(
+        l.project.join("cfleet.toml"),
+        "name='work'\nlinux='.'\nplaying='test -e $LAB/running || exit 1; echo $$ > $LAB/new; mv $LAB/new $LAB/rule; exec sleep 60'\n",
+    )
+    .unwrap();
+    l.ok(&[
+        "run",
+        "a",
+        "touch $LAB/running; until test -e $LAB/rule; do sleep .05; done",
+    ]);
+    let pid = fs::read_to_string(l.dir.join("rule")).unwrap();
+    l.until(|| !lives(&pid));
+}
+#[test]
+fn an_unknown_disk_is_not_a_full_one() {
+    let l = Lab::new();
+    l.ok(&["run", "kept", "true"]);
+    let lanes = || fs::read_dir(l.dir.join("state/mirrors")).unwrap().count();
+    assert_eq!(lanes(), 1);
+    let cfg = l.dir.join("state/machines.toml");
+    let text = fs::read_to_string(&cfg).unwrap();
+    fs::write(&cfg, text + "[machine.local.limits]\nmin_disk_gb = 1\n").unwrap();
+    let df = l.dir.join("bin/df");
+    fs::write(&df, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&df, fs::Permissions::from_mode(0o700)).unwrap();
+    let job = l.start(&["run", "other", "true"]);
+    let state = || fs::read_to_string(l.dir.join("state/state.json")).unwrap();
+    l.until(|| {
+        let state: Value = serde_json::from_str(&state()).unwrap();
+        state["jobs"][0]["idle"].as_u64() > Some(0)
+    });
+    assert_eq!(lanes(), 2);
+    fs::remove_file(df).unwrap();
+    assert_eq!(job.code(), 0);
+}
+#[test]
+fn results_out_of_reach_keep_back_no_others() {
+    let l = Lab::new();
+    l.worker();
+    let block = l.dir.join("block-fetch");
+    fs::write(&block, "").unwrap();
+    for name in ["one", "two"] {
+        let text = format!("echo {name} > out/{name}");
+        assert_eq!(l.start(&["run", "a", &text]).code(), 252);
+    }
+    fs::remove_file(block).unwrap();
+    let mut pending: Vec<_> = fs::read_dir(l.dir.join("state/pending"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    pending.sort();
+    let text = fs::read_to_string(&pending[0]).unwrap();
+    fs::write(&pending[0], text.replace("\"helper\"", "\"removed\"")).unwrap();
+    let o = l.cmd(&["fetch", "a"]).output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no longer in machines.toml"));
+    assert!(l.project.join("out/a/two").exists());
+    assert!(pending[0].exists() && !pending[1].exists());
+}
+#[test]
+#[cfg(target_os = "linux")]
+fn a_stop_finds_the_children_of_what_it_finds() {
+    let l = Lab::new();
+    let job = l.start(&[
+        "run",
+        "a",
+        "(setsid sh -c 'env -i sh -c \"echo \\$\\$ > $LAB/new; mv $LAB/new $LAB/child; exec sleep 90\"; true' &)
+until test -s $LAB/child; do sleep .05; done; touch $LAB/running; sleep 40",
+    ]);
+    l.until(|| l.dir.join("running").exists());
+    let pid = fs::read_to_string(l.dir.join("child")).unwrap();
+    assert!(lives(&pid));
+    unsafe { libc::kill(job.0.id() as i32, libc::SIGTERM) };
+    assert_eq!(job.code(), 143);
+    l.until(|| !lives(&pid));
 }

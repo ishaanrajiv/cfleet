@@ -386,7 +386,11 @@ pub struct Simulators {
 }
 impl Simulators {
     pub fn look(&mut self, leader: i32) {
-        self.add(&processes(), leader)
+        let table = processes();
+        // Without an answer there is nothing to compare with.
+        if !table.is_empty() {
+            self.add(&table, leader)
+        }
     }
     fn add(&mut self, table: &[Process], leader: i32) {
         let rows = rows(table);

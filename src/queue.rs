@@ -261,25 +261,34 @@ pub struct Lease<'a> {
 impl<'a> Lease<'a> {
     // A nested local run shares its parent's allocation. It can read
     // cancellation state and record a result but must never release it.
-    /// `lane`: the folder of its lane.
-    pub fn parent(dir: &'a Path, pool: &Pool, job: &mut Job, lane: &str) -> Result<Option<Self>> {
+    /// `mirror` and `folder`: its lane here, by name and by place.
+    pub fn parent(
+        dir: &'a Path,
+        pool: &Pool,
+        job: &mut Job,
+        mirror: &str,
+        folder: &Path,
+    ) -> Result<Option<Self>> {
         if !job.eligible.contains(&pool.local) || env::var("CFLEET_ACTIVE").as_deref() != Ok("1") {
             return Ok(None);
         }
         let Ok(key) = env::var("CFLEET_PARENT") else {
             return Ok(None);
         };
-        let above = env::var("CFLEET_MIRRORS").unwrap_or_default();
-        let mut lanes: Vec<String> = above
-            .split(':')
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
+        let list = |name| -> Vec<String> {
+            let text = env::var(name).unwrap_or_default();
+            let parts = text.split(':').filter(|s| !s.is_empty());
+            parts.map(str::to_owned).collect()
+        };
+        // Locks, as two names can be one folder, and a quick run holds none.
+        mkdir(folder.parent().context("no folder for lanes")?)?;
+        let lock = files::folder_lock(dir, folder)?;
+        let mut lanes = list("CFLEET_HELD");
         ensure!(
-            !lanes.iter().any(|l| l == lane),
+            !lanes.contains(&lock) && !list("CFLEET_MIRRORS").iter().any(|m| m == mirror),
             "nested run cannot reuse an active lane"
         );
-        lanes.push(lane.to_owned());
+        lanes.push(lock);
         let inner = if job.quick {
             None // It uses the lane as it is, and waits for nobody.
         } else {
@@ -365,9 +374,9 @@ impl<'a> Lease<'a> {
     /// A place, if there is one now. A machine that was disabled or removed
     /// since this job came gets no more of them.
     pub fn admit(&self, pool: &Pool) -> Result<Option<Job>> {
-        let gone = pool.gone(self.dir);
         self.change(|s, i| {
-            for name in gone {
+            // In here, or the answer could be old by the time of the turn.
+            for name in pool.gone(self.dir) {
                 if s.jobs[i].eligible.contains(&name) {
                     s.jobs[i].retry_after.insert(name, now() + 5000);
                 }
@@ -437,7 +446,9 @@ impl<'a> Lease<'a> {
             if let Some(n) = tail.iter().position(|b| *b == b'\n') {
                 let mut tmp = tempfile::NamedTempFile::new_in(self.dir)?;
                 tmp.write_all(&tail[n + 1..])?;
+                tmp.as_file().sync_data()?;
                 tmp.persist(path)?;
+                File::open(self.dir)?.sync_all()?;
             }
         }
         Ok(())

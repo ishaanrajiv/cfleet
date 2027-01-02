@@ -495,12 +495,19 @@ pub struct Receipt {
     /// The checkout that asked. Older receipts don't say.
     #[serde(default)]
     pub root: Option<PathBuf>,
+    /// Which folder that was. Another one can have its name by now.
+    #[serde(default)]
+    pub root_id: Option<String>,
 }
 impl Receipt {
     /// The other checkout these results are for, unless that one is gone.
     fn elsewhere(&self, root: &Path) -> Option<&Path> {
         let asked = self.root.as_deref()?;
-        (asked != root && asked.is_dir()).then_some(asked)
+        let same = |dir: &Path| self.root_id.is_none() || self.root_id == identity(dir);
+        if self.root_id.is_some() && same(root) {
+            return None; // It was moved here.
+        }
+        (asked != root && asked.is_dir() && same(asked)).then_some(asked)
     }
     /// How it ended, as the machine noted. None: nothing is noted there.
     pub fn outcome(&self, home: &Path, machine: &Machine) -> Result<Option<worker::End>> {
@@ -545,6 +552,12 @@ impl Receipt {
     /// later job has returned since stays.
     pub fn get(&self, home: &Path, pool: &Pool, root: &Path, late: bool) -> Result<worker::End> {
         valid(&self.key)?;
+        ensure!(
+            late || self.root_id.is_none() || self.root_id == identity(root),
+            "{} was moved or replaced while the job ran. Its results wait for `cfleet fetch {}`",
+            root.display(),
+            self.lane
+        );
         let m = pool
             .machine
             .get(&self.machine)
@@ -586,6 +599,11 @@ impl Receipt {
                 }
                 let src = out.join(rel);
                 ensure!(!src.is_symlink(), "linked result");
+                mkdir(file.parent().unwrap())?;
+                let tmp = tempfile::NamedTempFile::new_in(file.parent().unwrap())?;
+                fs::copy(&src, tmp.path())?;
+                let version = digest(tmp.path())?;
+                // Last, as somebody may have edited it meanwhile.
                 let newer = file.try_exists()?
                     && file
                         .metadata()?
@@ -602,17 +620,13 @@ impl Receipt {
                         if late && from.parse().is_ok_and(|t: u64| t > self.started) {
                             continue;
                         }
-                    } else if current != digest(&src)? {
+                    } else if current != version {
                         bail!(
                             "newer local output {}; move it aside before fetching",
                             file.display()
                         );
                     }
                 }
-                mkdir(file.parent().unwrap())?;
-                let tmp = tempfile::NamedTempFile::new_in(file.parent().unwrap())?;
-                fs::copy(src, tmp.path())?;
-                let version = digest(tmp.path())?;
                 tmp.persist(file)?;
                 fs::write(marker, format!("{version}\n{}", self.started))?;
             }
@@ -659,6 +673,7 @@ pub fn fetch(home: &Path, pool: &Pool, root: &Path, project: &str, lane: &str) -
     }
     found.sort_by_key(|r| r.started);
     let mut unfinished = vec![];
+    let mut failed = vec![];
     for r in found {
         let Ok(claim) = fs::File::open(r.path(home)) else {
             continue; // Collected just now
@@ -670,11 +685,24 @@ pub fn fetch(home: &Path, pool: &Pool, root: &Path, project: &str, lane: &str) -
         if !r.path(home).exists() {
             continue;
         }
-        let machine = pool
-            .machine
-            .get(&r.machine)
-            .context("missing result host")?;
-        if r.outcome(home, machine)?.is_none() {
+        // One that can't be had keeps none of the others.
+        let known = pool.machine.get(&r.machine);
+        let end = known
+            .context("the machine is no longer in machines.toml")
+            .and_then(|m| r.outcome(home, m))
+            .and_then(|end| {
+                end.is_some()
+                    .then(|| r.get(home, pool, root, true))
+                    .transpose()
+            });
+        let end = match end {
+            Ok(end) => end,
+            Err(e) => {
+                failed.push(format!("{}: {e:#}", r.key));
+                continue;
+            }
+        };
+        let Some(end) = end else {
             // Its caller is gone. The machine ends the job soon after that, and
             // may still be busy with it.
             if now().saturating_sub(r.started) > 86_400_000 {
@@ -682,14 +710,14 @@ pub fn fetch(home: &Path, pool: &Pool, root: &Path, project: &str, lane: &str) -
             }
             unfinished.push(format!("{}: no result on {}", r.key, r.machine));
             continue;
-        }
-        let end = r.get(home, pool, root, true)?;
+        };
         println!("{}: {} ({})", r.key, end.how, end.code);
         n += 1;
     }
     for line in &unfinished {
         eprintln!("cfleet: {line}")
     }
+    ensure!(failed.is_empty(), "{}", failed.join("\n"));
     others.sort_unstable();
     others.dedup();
     ensure!(
@@ -761,6 +789,25 @@ fn protect(path: &str, wild: bool, below: bool) -> String {
     }
     rule
 }
+/// The paths in a folder that `skip` names.
+fn matching(dir: &Path, skip: &str) -> Vec<String> {
+    let mut found = vec![String::new()];
+    for want in skip.split('/') {
+        let mut next = vec![];
+        for path in &found {
+            for e in fs::read_dir(dir.join(path)).into_iter().flatten().flatten() {
+                if let Ok(name) = e.file_name().into_string()
+                    && wild(want.as_bytes(), name.as_bytes())
+                {
+                    let sep = if path.is_empty() { "" } else { "/" };
+                    next.push(format!("{path}{sep}{name}"));
+                }
+            }
+        }
+        found = next;
+    }
+    found
+}
 /// Makes the mirror match the inputs. `keep`: paths of the project that are never
 /// sent, so what the machine has there is its own.
 pub fn apply(from: &Path, to: &Path, seed: Option<&str>, keep: &[String]) -> Result<()> {
@@ -790,6 +837,15 @@ pub fn apply(from: &Path, to: &Path, seed: Option<&str>, keep: &[String]) -> Res
         }
         c.arg(protect(path, true, false))
             .arg(protect(path, true, true));
+        // For rsync `?` is one byte.
+        if path.contains('?') {
+            for name in matching(to, path) {
+                if !name.is_ascii() {
+                    c.arg(protect(&name, false, false))
+                        .arg(protect(&name, false, true));
+                }
+            }
+        }
     }
     if let Some(s) = seed {
         safe_folder(s)?;
@@ -842,6 +898,16 @@ pub fn sweep_scratch(home: &Path) {
         let name = e.file_name();
         let name = name.to_string_lossy();
         // A new folder isn't locked for a moment.
+        // Of a caller that was killed before it was in the queue.
+        if name.starts_with("live-") {
+            if older(&e, 600)
+                && let Ok(lock) = fs::File::open(e.path())
+                && lock.try_lock().is_ok()
+            {
+                let _ = fs::remove_file(e.path());
+            }
+            continue;
+        }
         let least = if name.starts_with(SCRATCH) {
             60
         } else if name.starts_with(".tmp") {
@@ -889,7 +955,7 @@ fn on_disk(m: &fs::Metadata) -> u64 {
 
 /// What tells this folder from another that has its name later. None where the
 /// file system doesn't keep when a folder was made.
-fn identity(dir: &Path) -> Option<String> {
+pub fn identity(dir: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     let m = dir.symlink_metadata().ok().filter(|m| m.is_dir())?;
     let made = m.created().ok()?.duration_since(UNIX_EPOCH).ok()?;
@@ -936,7 +1002,10 @@ pub fn prune(
         place.push(b'\n');
         place.extend(identity(dir).unwrap_or_default().bytes())
     }
-    fs::write(marks.join(keep), place)?;
+    // At once, or one cut short would name another folder.
+    let mut mark = tempfile::NamedTempFile::new_in(&marks)?;
+    mark.write_all(&place)?;
+    mark.persist(marks.join(keep))?;
     if budget == 0 && min_disk_gb == 0 {
         return Ok(());
     }
@@ -957,17 +1026,9 @@ pub fn prune(
         let (dir, made) = match place.split_once('\n') {
             Some((dir, made)) => (PathBuf::from(dir), Some(made.to_owned())),
             None if place.is_empty() => (base.join("mirrors").join(&name), None),
-            // Up to 0.5 a mark had no more than the place. It was written when
-            // the lane was last used, so a folder made later is another one.
-            None => {
-                let dir = PathBuf::from(&place);
-                let made = dir.symlink_metadata().and_then(|m| m.created());
-                if !made.is_ok_and(|t| t <= used) {
-                    continue;
-                }
-                let made = identity(&dir);
-                (dir, made)
-            }
+            // Up to 0.5 a mark had no more than the place. Which folder that was
+            // is known once the lane is used again.
+            None => continue,
         };
         if dir.is_symlink() || !dir.is_dir() || made.is_some() && made != identity(&dir) {
             continue;
@@ -987,15 +1048,9 @@ pub fn prune(
     }
     entries.sort_unstable();
     for (_, name, dir, made, inputs, size) in entries {
-        if (budget == 0 || total <= budget)
-            && (min_disk_gb == 0
-                || limits::Reading::observe(&limits::Limits {
-                    min_disk_gb,
-                    ..Default::default()
-                })
-                .disk
-                    >= min_disk_gb)
-        {
+        // No answer is no reason to delete anything.
+        let full = || min_disk_gb > 0 && limits::free_gb().is_some_and(|n| n < min_disk_gb);
+        if (budget == 0 || total <= budget) && !full() {
             break;
         }
         let lock = fs::File::options()
