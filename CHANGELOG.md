@@ -4,7 +4,7 @@ Versions follow [semantic versioning](https://semver.org). Before 1.0, a minor v
 
 Use builds of one version on all sides. `cfleet` sends its own build to the other machines, so updating the coordinator is enough.
 
-## Unreleased
+## 0.5.0 (2027-01-02)
 
 - A job goes to the machine where it will probably end first. cfleet learns from its ledger how fast each machine is for each kind of work, such as `cargo test` or `ffmpeg`, what sending files and an empty lane cost, and how much a busy machine slows a job down. **This changes what `order` means:** it decides only where the difference is small or not known yet. Before, a job always went to the lowest `order` with room, however slow that machine was. Set `by_speed = false` at the top of `machines.toml` to keep that.
 - `cfleet where` says when a job would be done on each machine, and what that rests on.
