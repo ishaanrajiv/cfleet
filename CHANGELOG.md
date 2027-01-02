@@ -4,7 +4,7 @@ Versions follow [semantic versioning](https://semver.org). Before 1.0, a minor v
 
 Use builds of one version on all sides. `cfleet` sends its own build to the other machines, so updating the coordinator is enough.
 
-## Unreleased
+## 0.4.0 (2027-01-02)
 
 - Machines with the same `order` share the work. A job goes to the one with the smaller share of its threads in use. Before, the first by name got every job until it was full. `order` is 0 if you don't set it, so this is the default. To fill one machine first, give it a lower `order`.
 - `cfleet run` takes a lane back to the machine where it last ran, if that one has room, so a build there goes on from its files. Any other job on that machine sent the lane to one of the same `order`, where it built from nothing. A failed run counts as well, and runs of the last 14 days do. A lower `order`, `free`, `avoid`, `--on` and reservations still go first.
