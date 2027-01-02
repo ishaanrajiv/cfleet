@@ -2,6 +2,7 @@
 // Per-client locks distinguish a dead submitter from one waiting on a busy host.
 use crate::*;
 use fs::File;
+use std::io::{Read, Seek, SeekFrom};
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Hold {
@@ -157,9 +158,10 @@ pub fn read_log(dir: &Path) -> Result<Vec<Record>> {
     if !p.try_exists()? {
         return Ok(vec![]);
     }
-    Ok(fs::read_to_string(p)?
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
+    // A power cut can leave any bytes in a line. The others still count.
+    Ok(fs::read(p)?
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
         .collect())
 }
 pub fn save(path: &Path, obj: &impl Serialize) -> Result<()> {
@@ -293,17 +295,18 @@ impl<'a> Lease<'a> {
         let file = File::create_new(live(dir, &job.id))?;
         file.lock()?;
         let id = job.id.clone();
+        let estimates = if job.estimates.is_empty() {
+            read_log(dir).map(|log| {
+                let of = |n: &String| (n.clone(), history::estimate(&log, &job, n));
+                job.eligible.iter().map(of).collect()
+            })
+        } else {
+            Ok(job.estimates.clone())
+        };
         let joined = edit(dir, |s| {
             let mut job = job;
+            job.estimates = estimates?;
             s.authorize(&mut job)?;
-            if job.estimates.is_empty() {
-                let log = read_log(dir)?;
-                job.estimates = job
-                    .eligible
-                    .iter()
-                    .map(|n| (n.clone(), history::estimate(&log, &job, n)))
-                    .collect()
-            }
             s.jobs.push(job);
             Ok(())
         });
@@ -356,8 +359,23 @@ impl<'a> Lease<'a> {
         let path = self.dir.join("jobs.jsonl");
         let mut line = serde_json::to_vec(&r)?;
         line.push(b'\n');
-        let mut out = File::options().create(true).append(true).open(&path)?;
+        let mut out = File::options()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&path)?;
+        // A writer that was cut off leaves half a line. It costs only itself.
+        let mut last = *b"\n";
+        if out.metadata()?.len() > 0 {
+            out.seek(SeekFrom::End(-1))?;
+            out.read_exact(&mut last)?;
+        }
+        if last != *b"\n" {
+            line.insert(0, b'\n')
+        }
         out.write_all(&line)?;
+        // Or a power cut takes the last minute's records.
+        out.sync_data()?;
         if out.metadata()?.len() > 32 * 1024 * 1024 {
             let bytes = fs::read(&path)?;
             let tail = &bytes[bytes.len() / 2..];
@@ -763,7 +781,82 @@ fn outlook(j: &Job, log: &[Record], deadline: Option<u64>) -> Value {
     };
     json!({"id":j.id,"project":j.project,"lane":j.lane,"who":j.who,"machine":j.machine,"ran_ms":ran,"usual_ms":estimate,"then":then})
 }
+/// What `cfleet ledger` shows.
+fn ledger(home: &Path, pool: &Pool, action: Action, as_json: bool) -> Result<Value> {
+    let Action::Ledger {
+        hours,
+        jobs,
+        ends,
+        reasons,
+        files,
+        repeats,
+        machine,
+    } = action
+    else {
+        unreachable!()
+    };
+    ensure!(hours.is_finite() && hours > 0., "invalid hours");
+    if let Some(n) = &machine {
+        pool.check(n)?
+    }
+    let rows: Vec<_> = read_log(home)?
+        .into_iter()
+        .filter(|r| {
+            now().saturating_sub(r.ended) < (hours * 3600000.) as u64
+                && machine
+                    .as_ref()
+                    .is_none_or(|n| r.job.machine.as_ref() == Some(n))
+        })
+        .collect();
+    let mut counts = Map::new();
+    let mut repeated = Map::new();
+    for r in &rows {
+        *counts.entry(&r.how).or_insert(0) += 1;
+        *repeated
+            .entry(format!(
+                "{}:{}:{}",
+                r.job.project, r.job.fingerprint, r.job.files
+            ))
+            .or_insert(0) += 1;
+    }
+    repeated.retain(|_, v| *v > 1);
+    let mut data = json!({"attempts":rows.len(),"run_ms":rows.iter().map(|r|r.run_ms).sum::<u64>(),"wait_ms":rows.iter().map(|r|r.job.started.unwrap_or(r.ended).saturating_sub(r.job.attempt_queued.max(r.job.queued))).sum::<u64>()});
+    let totals = report::aggregate(&rows);
+    data["by_project"] = totals["by_project"].clone();
+    if ends {
+        data["outcomes"] = totals["outcomes"].clone()
+    }
+    if repeats {
+        data["again"] = totals["again"].clone()
+    }
+    if jobs || !as_json {
+        data["jobs"] = json!(rows)
+    }
+    if ends {
+        data["ends"] = json!(counts)
+    }
+    if reasons {
+        data["reasons"] = json!(
+            rows.iter()
+                .flat_map(|r| r.job.why.iter().chain(r.job.allowed.iter()))
+                .collect::<Vec<_>>()
+        )
+    }
+    if files {
+        data["files"] = json!({"sent_bytes":rows.iter().map(|r|r.sent_bytes).sum::<u64>(),"input_bytes":rows.iter().map(|r|r.job.input_bytes).sum::<u64>(),"send_ms":rows.iter().map(|r|r.send_ms).sum::<u64>(),"fetch_ms":rows.iter().map(|r|r.fetch_ms).sum::<u64>()})
+    }
+    if repeats {
+        data["repeats"] = json!(repeated)
+    }
+    Ok(data)
+}
 pub fn control(home: &Path, pool: &Pool, action: Action, as_json: bool) -> Result<()> {
+    // Everyone waits for `edit`, so nothing reads the ledger in there.
+    if matches!(action, Action::Ledger { .. }) {
+        output(ledger(home, pool, action, as_json)?, as_json);
+        return Ok(());
+    }
+    let mut affected = vec![];
     let probe = matches!(&action, Action::Status { probe: true, .. });
     let mut data = edit(home, |s| {
         Ok(match action {
@@ -861,8 +954,7 @@ pub fn control(home: &Path, pool: &Pool, action: Action, as_json: bool) -> Resul
                 } else {
                     ensure!(!m.now && !m.off && m.delay.is_none(), "name a machine")
                 }
-                let log = read_log(home)?;
-                let jobs: Vec<_> = s
+                affected = s
                     .jobs
                     .iter()
                     .filter(|j| {
@@ -872,14 +964,11 @@ pub fn control(home: &Path, pool: &Pool, action: Action, as_json: bool) -> Resul
                         })
                     })
                     .map(|j| {
-                        outlook(
-                            j,
-                            &log,
-                            j.machine.as_ref().and_then(|n| s.mine.get(n)?.deadline),
-                        )
+                        let deadline = j.machine.as_ref().and_then(|n| s.mine.get(n)?.deadline);
+                        (j.clone(), deadline)
                     })
                     .collect();
-                json!({"mine":s.mine,"jobs":jobs})
+                json!({"mine":s.mine,"jobs":[]})
             }
             Action::Free { machine, hours } => {
                 if let Some(n) = machine {
@@ -923,73 +1012,18 @@ pub fn control(home: &Path, pool: &Pool, action: Action, as_json: bool) -> Resul
                 }
                 json!({"project":p.name,"avoid":map})
             }
-            Action::Ledger {
-                hours,
-                jobs,
-                ends,
-                reasons,
-                files,
-                repeats,
-                machine,
-            } => {
-                ensure!(hours.is_finite() && hours > 0., "invalid hours");
-                if let Some(n) = &machine {
-                    pool.check(n)?
-                }
-                let rows: Vec<_> = read_log(home)?
-                    .into_iter()
-                    .filter(|r| {
-                        now().saturating_sub(r.ended) < (hours * 3600000.) as u64
-                            && machine
-                                .as_ref()
-                                .is_none_or(|n| r.job.machine.as_ref() == Some(n))
-                    })
-                    .collect();
-                let mut counts = Map::new();
-                let mut repeated = Map::new();
-                for r in &rows {
-                    *counts.entry(&r.how).or_insert(0) += 1;
-                    *repeated
-                        .entry(format!(
-                            "{}:{}:{}",
-                            r.job.project, r.job.fingerprint, r.job.files
-                        ))
-                        .or_insert(0) += 1;
-                }
-                repeated.retain(|_, v| *v > 1);
-                let mut data = json!({"attempts":rows.len(),"run_ms":rows.iter().map(|r|r.run_ms).sum::<u64>(),"wait_ms":rows.iter().map(|r|r.job.started.unwrap_or(r.ended).saturating_sub(r.job.attempt_queued.max(r.job.queued))).sum::<u64>()});
-                let totals = report::aggregate(&rows);
-                data["by_project"] = totals["by_project"].clone();
-                if ends {
-                    data["outcomes"] = totals["outcomes"].clone()
-                }
-                if repeats {
-                    data["again"] = totals["again"].clone()
-                }
-                if jobs || !as_json {
-                    data["jobs"] = json!(rows)
-                }
-                if ends {
-                    data["ends"] = json!(counts)
-                }
-                if reasons {
-                    data["reasons"] = json!(
-                        rows.iter()
-                            .flat_map(|r| r.job.why.iter().chain(r.job.allowed.iter()))
-                            .collect::<Vec<_>>()
-                    )
-                }
-                if files {
-                    data["files"] = json!({"sent_bytes":rows.iter().map(|r|r.sent_bytes).sum::<u64>(),"input_bytes":rows.iter().map(|r|r.job.input_bytes).sum::<u64>(),"send_ms":rows.iter().map(|r|r.send_ms).sum::<u64>(),"fetch_ms":rows.iter().map(|r|r.fetch_ms).sum::<u64>()})
-                }
-                if repeats {
-                    data["repeats"] = json!(repeated)
-                }
-                data
-            }
             _ => unreachable!(),
         })
     })?;
+    if !affected.is_empty() {
+        // The reservation holds already, whatever the ledger is like.
+        let log = read_log(home).unwrap_or_else(|e| {
+            fault(&format!("no estimates: {e:#}"));
+            vec![]
+        });
+        let jobs = affected.iter().map(|(j, until)| outlook(j, &log, *until));
+        data["jobs"] = jobs.collect();
+    }
     if probe && let Some(rows) = data["machines"].as_array_mut() {
         limits::probe(home, pool, rows);
     }

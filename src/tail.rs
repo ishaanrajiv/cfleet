@@ -66,8 +66,9 @@ impl Tail {
         }
     }
 }
+// The ledger counts the starts alone, and is where this is looked up.
 fn name(job: &Job) -> String {
-    format!("{}-{}", job.id, job.attempt)
+    format!("{}-{}", job.id, job.starts())
 }
 fn prune(dir: &Path) {
     let mut files = fs::read_dir(dir)
